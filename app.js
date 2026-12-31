@@ -173,9 +173,9 @@
 
   /* ---------------- cell-logic 포팅 ---------------- */
   function isUnknownName(name) { return String(name == null ? '' : name).replace(/\?/g, '').trim() === ''; }
-  // 셀 번들에 hide_year:true 가 있는 셀(임현우 셀)은 이름 옆 출생연도 숫자를 표시하지 않는다.
+  // 셀 번들에 hide_year:true 가 있는 셀은 이름 옆 출생연도 숫자를 표시하지 않는다.
   function hidesBirthYear() { return !!(S.cell && S.cell.hide_year); }
-  // 셀 번들에 group_display 가 있으면 상단 헤더는 그 표기를 그대로 쓴다(임현우 셀: '시온 중그룹(권봉준 엘더)').
+  // 셀 번들에 group_display 가 있으면 상단 헤더는 그 표기를 그대로 쓴다.
   function groupHeaderLabel(cell) {
     return cell && cell.group_display ? cell.group_display : (cell.group_name + ' · ' + cell.id + '번');
   }
@@ -183,7 +183,7 @@
   function groupReportLabel(cell) {
     return cell && cell.group_display ? cell.group_display : cell.group_name;
   }
-  // 셀 번들에 prayer_weeks:true 가 있는 셀(임현우 셀)은 기도 탭에 주일 주차 바·주일별 필터·기도제목 복사를 쓴다.
+  // 셀 번들에 prayer_weeks:true 가 있는 셀은 기도 탭에 주일 주차 바·주일별 필터·기도제목 복사를 쓴다.
   function prayerWeeksEnabled() { return !!(S.cell && S.cell.prayer_weeks); }
   // 다가오는 주일(오늘부터 가장 가까운 일요일, 일요일 당일이면 오늘).
   function upcomingSunday(d) {
