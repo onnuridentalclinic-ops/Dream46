@@ -76,7 +76,7 @@ img { display: block; max-width: 100%; }
 .container {
   max-width: 512px;
   margin: 0 auto;
-  padding: calc(12px + env(safe-area-inset-top)) 16px calc(96px + env(safe-area-inset-bottom));
+  padding: calc(12px + env(safe-area-inset-top)) 16px calc(150px + env(safe-area-inset-bottom));
 }
 .stack > * + * { margin-top: 12px; }
 .stack-lg > * + * { margin-top: 28px; }
@@ -318,3 +318,53 @@ select.input { appearance: none; -webkit-appearance: none; padding-right: 32px;
 .install-text { min-width: 0; }
 .install-ic { display: inline-block; width: 16px; height: 16px; vertical-align: -3px; margin: 0 2px; color: var(--primary); }
 .install-card .tiny { line-height: 1.5; }
+
+/* ---------- member avatars (cell members with photos in encrypted bundle) ---------- */
+.ava { width: 40px; height: 40px; border-radius: 50%; overflow: hidden; flex: none; display: inline-flex; align-items: center; justify-content: center; background: var(--chip); color: var(--muted-foreground); }
+.ava img { width: 100%; height: 100%; object-fit: cover; border-radius: 50%; display: block; }
+.ava-ic { width: 56%; height: 56%; }
+.ava-empty { color: color-mix(in oklab, var(--muted-foreground) 70%, var(--card)); }
+.who { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.ava-row { width: 36px; height: 36px; }
+.ava-chip { width: 28px; height: 28px; }
+.ava-meta { width: 28px; height: 28px; vertical-align: -8px; margin-right: 5px; }
+.pill.has-ava { padding: 0 14px 0 7px; gap: 7px; }
+.urgent-badge { display: inline-block; margin-right: 6px; background: color-mix(in oklab, var(--destructive) 14%, var(--card)); color: var(--destructive); font-size: 12px; font-weight: 800; border-radius: 6px; padding: 1px 7px; line-height: 1.4; }
+.row-phone { display: block; margin-top: 1px; font-size: 13px; font-weight: 600; color: var(--muted-foreground); text-decoration: none; font-variant-numeric: tabular-nums; }
+
+/* 출석 탭: 알약형 상태 버튼(기존 셀에서도 아바타 자리 대체) */
+.att-ava { width: 40px; height: 40px; border: 2px solid var(--input); }
+.att-ava.is-present { border-color: var(--present); }
+.att-ava.is-online { border-color: var(--online); }
+.att-ava.is-absent { border-color: var(--absent); }
+
+/* ---------- card-type attendance ---------- */
+.btn-quick { height: 44px; min-height: 44px; padding: 0 8px; font-size: 14px; font-weight: 600; }
+.mc-list { display: flex; flex-direction: column; gap: 14px; }
+.member-card { background: var(--card); border: 1px solid var(--border); border-radius: 18px; padding: 16px; box-shadow: 0 1px 2px rgba(15, 35, 28, .04), 0 8px 20px rgba(15, 35, 28, .05); }
+.member-card.is-present { border-color: color-mix(in oklab, var(--present) 38%, var(--border)); }
+.member-card.is-online { border-color: color-mix(in oklab, var(--online) 38%, var(--border)); }
+.member-card.is-absent { border-color: color-mix(in oklab, var(--absent) 38%, var(--border)); }
+.mc-top { display: flex; align-items: center; gap: 14px; }
+.mc-ava { width: 64px; height: 64px; border: 2px solid var(--input); background: var(--chip); }
+.mc-ava.is-present { border-color: var(--present); }
+.mc-ava.is-online { border-color: var(--online); }
+.mc-ava.is-absent { border-color: var(--absent); }
+.mc-id { flex: 1 1 0; min-width: 0; }
+.mc-name { font-size: 20px; font-weight: 800; line-height: 1.25; }
+.mc-role { margin-top: 1px; font-size: 14px; font-weight: 500; color: var(--muted-foreground); }
+.mc-phone { display: inline-block; margin-top: 2px; font-size: 16px; font-weight: 600; color: var(--muted-foreground); text-decoration: none; font-variant-numeric: tabular-nums; letter-spacing: .01em; }
+.mc-phone:active { color: var(--primary); }
+.mc-btns { margin-top: 14px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.mc-btn { height: 46px; min-height: 46px; border-radius: 999px; background: var(--chip); color: var(--chip-foreground); font-size: 15px; font-weight: 700; white-space: nowrap; display: inline-flex; align-items: center; justify-content: center; transition: background-color .15s ease, transform .06s ease; }
+.mc-btn:active { transform: scale(.96); }
+.mc-btn.is-present { background: var(--present); color: var(--status-foreground); }
+.mc-btn.is-online { background: var(--online); color: var(--status-foreground); }
+.mc-btn.is-absent { background: var(--absent); color: var(--status-foreground); }
+.mc-label { display: block; margin-top: 12px; }
+.mc-cap { display: block; margin: 0 2px 5px; font-size: 13px; font-weight: 700; color: var(--muted-foreground); }
+.mc-input { display: block; width: 100%; min-height: 62px; border-radius: 12px; border: 1px solid var(--input); background: var(--card); padding: 9px 12px; font-size: 15px; line-height: 1.45; color: var(--foreground); outline: none; resize: vertical; }
+.mc-input::placeholder { color: var(--muted-foreground); opacity: .8; }
+.mc-input:focus { border-color: var(--ring); box-shadow: 0 0 0 3px color-mix(in oklab, var(--ring) 28%, transparent); }
+.mc-check { margin-top: 10px; display: flex; align-items: center; gap: 9px; min-height: 40px; padding: 0 2px; font-size: 15px; font-weight: 600; }
+.mc-check input { width: 22px; height: 22px; margin: 0; accent-color: var(--destructive); }

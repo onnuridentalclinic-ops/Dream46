@@ -66,7 +66,8 @@
     'eye-off': '<path d="M2 2l20 20"/><path d="M6.71 6.71C4.42 8.14 2.86 10.13 2.06 11.65a1 1 0 0 0 0 .7C3.86 15.87 7.6 19 12 19c1.75 0 3.4-.5 4.87-1.37"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c4.4 0 8.14 3.13 9.94 6.65a1 1 0 0 1 0 .7c-.5.94-1.2 1.9-2.08 2.8"/><path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/>',
     check: '<path d="M20 6 9 17l-5-5"/>',
     share: '<path d="M12 15V4"/><path d="m8 7 4-4 4 4"/><path d="M8 11H6a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7a2 2 0 0 0-2-2h-2"/>',
-    logout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/>'
+    logout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/>',
+    user: '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>'
   };
 
   function ic(name, cls) {
@@ -169,6 +170,8 @@
   var gateTimer = null;
   var saveAttTimer = null;
   var sheetPayload = null;
+  var cardPrayerTimers = {};
+  var cardPrayerPending = {};
 
   /* ---------------- cell-logic 포팅 ---------------- */
   function isUnknownName(name) { return String(name == null ? '' : name).replace(/\?/g, '').trim() === ''; }
@@ -184,13 +187,35 @@
   }
   // 셀 번들에 prayer_weeks:true 가 있는 셀은 기도 탭에 주일 주차 바·주일별 필터·기도제목 복사를 쓴다.
   function prayerWeeksEnabled() { return !!(S.cell && S.cell.prayer_weeks); }
+  // 셀 번들에 card_ui:true 가 있는 셀은 출석 탭을 카드형 레이아웃으로 표시한다.
+  function cardUiEnabled() { return !!(S.cell && S.cell.card_ui); }
+  // 그 셀의 명단에 얼굴 사진(avatar)이 하나라도 있으면 아바타 표시를 켠다(사진 없는 셀원은 기본 아이콘).
+  function avatarsEnabled(cid) {
+    var id = cid == null ? S.cellId : cid;
+    for (var i = 0; i < S.allMembers.length; i++) {
+      var m = S.allMembers[i];
+      if (m.cell_id === id && m.avatar) return true;
+    }
+    return false;
+  }
+  // 셀원 얼굴 아바타. avatar 는 셀 암호문 안에만 있는 data:image/jpeg;base64 문자열이다.
+  function avatarHTML(m, cls) {
+    if (!m || !avatarsEnabled(m.cell_id)) return '';
+    var extra = cls ? ' ' + cls : '';
+    if (m.avatar) {
+      return '<span aria-hidden="true" class="ava' + extra + '"><img src="' + esc(m.avatar) + '" alt="" decoding="async"></span>';
+    }
+    return '<span aria-hidden="true" class="ava ava-empty' + extra + '">' + ic('user', 'ava-ic') + '</span>';
+  }
+  function telHref(phone) { return String(phone || '').replace(/[^0-9+]/g, ''); }
+  function newPrayerId() { return 'p' + Date.now() + Math.random().toString(36).slice(2, 8); }
   // 다가오는 주일(오늘부터 가장 가까운 일요일, 일요일 당일이면 오늘).
   function upcomingSunday(d) {
     var t = new Date((d || new Date()).getTime() + 324e5);
     t.setUTCDate(t.getUTCDate() + ((7 - t.getUTCDay()) % 7));
     return t.toISOString().slice(0, 10);
   }
-  // 출석 탭의 기준 주일. prayer_weeks 셀(임현우 셀)은 기도 탭과 똑같이 '다가오는 주일'을 쓴다.
+  // 출석 탭의 기준 주일. prayer_weeks 셀은 기도 탭과 똑같이 '다가오는 주일'을 쓴다.
   function attendanceSunday() {
     return prayerWeeksEnabled() ? upcomingSunday() : recentSunday();
   }
@@ -238,7 +263,7 @@
     return cells.filter(function (c) { return c.group_name === base.group_name; }).map(function (c) { return c.id; });
   }
   function prayerBlock(name, prayer) {
-    var mark = prayer.status === 'answered' ? ' [응답]' : '';
+    var mark = (prayer.urgent ? ' [긴급]' : '') + (prayer.status === 'answered' ? ' [응답]' : '');
     return '\u25A0 ' + name + mark + '\n' + prayer.content.trim();
   }
   function attendanceReport(cell, date, members, attMap) {
@@ -370,7 +395,7 @@
         id: String(r.id), cell_id: cid, member_id: r.m,
         status: r.s === 'answered' ? 'answered' : 'ongoing',
         week: r.d || null, created_at: r.t || new Date().toISOString(),
-        enc: r.c, content: content
+        enc: r.c, content: content, urgent: !!r.u
       });
     }
     list.sort(function (a, b) { return a.created_at < b.created_at ? 1 : (a.created_at > b.created_at ? -1 : 0); });
@@ -379,7 +404,7 @@
   }
   function saveCellPrayers(cid) {
     var list = S.prayersCache[cid] || [];
-    var raw = list.map(function (p) { return { id: p.id, m: p.member_id, s: p.status, d: p.week, c: p.enc, t: p.created_at }; });
+    var raw = list.map(function (p) { return { id: p.id, m: p.member_id, s: p.status, d: p.week, c: p.enc, t: p.created_at, u: p.urgent ? 1 : 0 }; });
     lsSet(K.prayers + cid, raw);
   }
   function saveAttendance() { lsSet(K.att + S.cellId, S.att); }
@@ -774,27 +799,209 @@
       '<button type="button" class="btn btn-outline" data-act="reset"' + (roster.length === 0 ? ' disabled' : '') + '>' + ic('rotate-ccw') + '초기화</button>' +
       '</div>';
 
-    html += '<ul class="card-list pad">' + roster.map(function (m) {
-      var e = attMap[m.id] || { s: null, r: '' };
-      var st = e.s || null;
-      var dn = displayName(m);
-      return '<li class="att-row" data-member="' + esc(m.id) + '">' +
-        '<div class="att-line">' +
-          '<span aria-hidden="true" class="att-dot' + (st ? ' is-' + st : '') + '"></span>' +
-          memberNameHTML(m) +
-          '<div role="group" aria-label="' + esc(dn) + ' 출석" class="att-btns">' +
-            STATUSES.map(function (x) {
-              return '<button type="button" class="status-btn' + (st === x.v ? ' is-' + x.v : '') + '" aria-label="' + esc(dn) + ' ' + x.label + '" aria-pressed="' + (st === x.v) + '" data-act="status" data-id="' + esc(m.id) + '" data-status="' + x.v + '">' + x.label + '</button>';
-            }).join('') +
+    if (cardUiEnabled()) {
+      // 카드형 출석 화면: 지난 주일 가져오기 보조 버튼 + 셀원 카드
+      html += '<div class="grid2">' +
+        '<button type="button" class="btn btn-outline btn-quick" data-act="carry-attendance">지난 내용 가져오기</button>' +
+        '<button type="button" class="btn btn-outline btn-quick" data-act="carry-prayer">지난 기도 가져오기</button>' +
+        '</div>';
+      if (roster.length === 0) {
+        html += '<p class="empty">출석할 셀원이 없어요.</p>';
+      } else {
+        html += '<ul class="mc-list">' + roster.map(function (m) { return memberCardHTML(m, attMap); }).join('') + '</ul>';
+      }
+    } else {
+      html += '<ul class="card-list pad">' + roster.map(function (m) {
+        var e = attMap[m.id] || { s: null, r: '' };
+        var st = e.s || null;
+        var dn = displayName(m);
+        var lead = avatarsEnabled(m.cell_id)
+          ? avatarHTML(m, 'att-ava' + (st ? ' is-' + st : ''))
+          : '<span aria-hidden="true" class="att-dot' + (st ? ' is-' + st : '') + '"></span>';
+        return '<li class="att-row" data-member="' + esc(m.id) + '">' +
+          '<div class="att-line">' +
+            lead +
+            memberNameHTML(m) +
+            '<div role="group" aria-label="' + esc(dn) + ' 출석" class="att-btns">' +
+              STATUSES.map(function (x) {
+                return '<button type="button" class="status-btn' + (st === x.v ? ' is-' + x.v : '') + '" aria-label="' + esc(dn) + ' ' + x.label + '" aria-pressed="' + (st === x.v) + '" data-act="status" data-id="' + esc(m.id) + '" data-status="' + x.v + '">' + x.label + '</button>';
+              }).join('') +
+            '</div>' +
           '</div>' +
-        '</div>' +
-        (st === 'absent' ? '<input class="input reason-input" aria-label="' + esc(dn) + ' 결석 사유" placeholder="결석 사유 (선택)" maxlength="200" value="' + esc(e.r || '') + '" data-reason="' + esc(m.id) + '" enterkeyhint="done">' : '') +
-        '</li>';
-    }).join('') + '</ul>';
+          (st === 'absent' ? '<input class="input reason-input" aria-label="' + esc(dn) + ' 결석 사유" placeholder="결석 사유 (선택)" maxlength="200" value="' + esc(e.r || '') + '" data-reason="' + esc(m.id) + '" enterkeyhint="done">' : '') +
+          '</li>';
+      }).join('') + '</ul>';
+    }
 
     html += '<button type="button" class="btn btn-primary btn-lg btn-block" data-act="copy-report">' + ic('copy') + '출석 복사</button>';
     html += '</div>';
     return html;
+  }
+
+  /* ---------------- 카드형 출석 ---------------- */
+  // 이 주일의 그 셀원 '진행 중' 기도제목을 최신순으로.
+  function ongoingPrayersOf(memberId, week) {
+    var list = S.prayersCache[S.cellId] || [];
+    return list.filter(function (p) {
+      return p.member_id === memberId && p.status === 'ongoing' && prayerWeekOf(p) === week;
+    }).sort(function (a, b) { return a.created_at < b.created_at ? 1 : (a.created_at > b.created_at ? -1 : 0); });
+  }
+  function memberCardHTML(m, attMap) {
+    var e = attMap[m.id] || { s: null, r: '' };
+    var st = e.s || null;
+    var dn = displayName(m);
+    var phone = m.phone ? String(m.phone).trim() : '';
+    var mine = ongoingPrayersOf(m.id, S.date);
+    var rec = mine.length ? mine[0] : null;
+    var html = '<li class="member-card' + (st ? ' is-' + st : '') + '" data-member="' + esc(m.id) + '">';
+    html += '<div class="mc-top">' +
+      avatarHTML(m, 'mc-ava' + (st ? ' is-' + st : '')) +
+      '<div class="mc-id">' +
+        '<p class="mc-name">' + esc(dn) + '</p>' +
+        (m.is_leader ? '<p class="mc-role">셀리더</p>' : '') +
+        (phone ? '<a class="mc-phone" href="tel:' + esc(telHref(phone)) + '" aria-label="' + esc(dn) + '에게 전화">' + esc(phone) + '</a>' : '') +
+      '</div>' +
+    '</div>';
+    html += '<div role="group" aria-label="' + esc(dn) + ' 출석" class="mc-btns">' + STATUSES.map(function (x) {
+      return '<button type="button" class="mc-btn' + (st === x.v ? ' is-' + x.v : '') + '" aria-label="' + esc(dn) + ' ' + x.label + '" aria-pressed="' + (st === x.v) + '" data-act="status" data-id="' + esc(m.id) + '" data-status="' + x.v + '">' + x.label + '</button>';
+    }).join('') + '</div>';
+    html += '<label class="mc-label"><span class="mc-cap">특이사항</span>' +
+      '<textarea class="mc-input" rows="2" maxlength="300" placeholder="특이사항을 입력해 주세요" data-note="' + esc(m.id) + '">' + esc(e.r || '') + '</textarea></label>';
+    html += '<label class="mc-label"><span class="mc-cap">기도제목</span>' +
+      '<textarea class="mc-input" rows="2" maxlength="500" placeholder="기도제목을 입력해 주세요" data-card-prayer="' + esc(m.id) + '">' + esc(rec ? rec.content || '' : '') + '</textarea></label>';
+    html += '<label class="mc-check"><input type="checkbox" data-urgent="' + esc(m.id) + '"' + (rec && rec.urgent ? ' checked' : '') + '><span>긴급 기도</span></label>';
+    html += '</li>';
+    return html;
+  }
+
+  // 카드의 기도제목 입력값을 기도 탭과 같은 기도제목 레코드에 저장한다(암호화 후 localStorage).
+  function commitCardPrayer(memberId, text) {
+    var list = S.prayersCache[S.cellId];
+    if (!list) return Promise.resolve();
+    var week = S.date;
+    var trimmed = String(text == null ? '' : text).trim();
+    var mine = ongoingPrayersOf(memberId, week);
+    if (!trimmed) {
+      if (mine.length) {
+        var kept = list.filter(function (p) {
+          return !(p.member_id === memberId && p.status === 'ongoing' && prayerWeekOf(p) === week);
+        });
+        S.prayersCache[S.cellId] = kept;
+        S.prayers = kept;
+        saveCellPrayers(S.cellId);
+      }
+      return Promise.resolve();
+    }
+    var rec = mine.length ? mine[0] : null;
+    if (!rec) {
+      rec = {
+        id: newPrayerId(), cell_id: S.cellId, member_id: memberId, status: 'ongoing',
+        week: week, created_at: new Date().toISOString(), enc: '', content: '', urgent: false
+      };
+      list.unshift(rec);
+    }
+    rec.content = text;
+    S.prayers = list;
+    return encPrayer(S.cellId, text).then(function (enc) {
+      rec.enc = enc;
+      saveCellPrayers(S.cellId);
+    }, function () {
+      saveCellPrayers(S.cellId);
+    });
+  }
+  function toggleCardUrgent(memberId, checked) {
+    var list = S.prayersCache[S.cellId];
+    if (!list) return;
+    var week = S.date;
+    var mine = ongoingPrayersOf(memberId, week);
+    var rec = mine.length ? mine[0] : null;
+    if (!rec) {
+      if (!checked) return;
+      rec = {
+        id: newPrayerId(), cell_id: S.cellId, member_id: memberId, status: 'ongoing',
+        week: week, created_at: new Date().toISOString(), enc: '', content: '', urgent: true
+      };
+      list.unshift(rec);
+      encPrayer(S.cellId, '').then(function (enc) {
+        rec.enc = enc;
+        saveCellPrayers(S.cellId);
+      }, function () {
+        saveCellPrayers(S.cellId);
+      });
+    } else {
+      rec.urgent = !!checked;
+      saveCellPrayers(S.cellId);
+    }
+    S.prayers = list;
+  }
+  function flushCardPrayer(id) {
+    if (cardPrayerTimers[id]) { clearTimeout(cardPrayerTimers[id]); delete cardPrayerTimers[id]; }
+    if (!(id in cardPrayerPending)) return null;
+    var val = cardPrayerPending[id];
+    delete cardPrayerPending[id];
+    return commitCardPrayer(id, val);
+  }
+  function flushAllCardPrayers() {
+    var ids = Object.keys(cardPrayerPending);
+    if (!ids.length) return Promise.resolve();
+    return Promise.all(ids.map(function (id) { return flushCardPrayer(id); }));
+  }
+  function carryAttendance() {
+    var prev = addWeeks(S.date, -1);
+    var prevMap = S.att[prev] || {};
+    var curMap = S.att[S.date] || {};
+    var roster = membersForAttendance(S.members, curMap);
+    var copied = 0;
+    var hadPrev = false;
+    roster.forEach(function (m) {
+      var pe = prevMap[m.id];
+      if (!pe || !pe.s) return;
+      hadPrev = true;
+      var ce = curMap[m.id];
+      if (ce && ce.s) return; // 이번 주일에 이미 표시한 셀원은 그대로 둔다.
+      curMap[m.id] = { s: pe.s, r: pe.r || '' };
+      copied += 1;
+    });
+    if (!copied) {
+      toast(hadPrev ? '이번 주일에 이미 다 표시되어 있어요.' : formatSunday(prev) + '에 저장된 출석 기록이 없어요.');
+      return;
+    }
+    S.att[S.date] = curMap;
+    saveAttendance();
+    render();
+    toast('지난 주일 내용을 ' + copied + '명 불러왔어요.');
+  }
+  async function carryPrayer() {
+    await ensureCellPrayers(S.cellId);
+    var prev = addWeeks(S.date, -1);
+    var list = S.prayersCache[S.cellId] || [];
+    var prevOngoing = list.filter(function (p) {
+      return prayerWeekOf(p) === prev && p.status === 'ongoing' && p.content && p.content.trim();
+    });
+    var added = 0;
+    for (var i = 0; i < prevOngoing.length; i++) {
+      var p = prevOngoing[i];
+      var has = list.some(function (q) {
+        return q.member_id === p.member_id && prayerWeekOf(q) === S.date && q.content && q.content.trim();
+      });
+      if (has) continue;
+      var enc = '';
+      try { enc = await encPrayer(S.cellId, p.content); } catch (e) {}
+      list.unshift({
+        id: newPrayerId(), cell_id: S.cellId, member_id: p.member_id, status: 'ongoing',
+        week: S.date, created_at: new Date().toISOString(), enc: enc, content: p.content, urgent: false
+      });
+      added += 1;
+    }
+    if (!added) {
+      toast(prevOngoing.length ? '이번 주일에 이미 다 불러왔어요.' : formatSunday(prev) + '에 저장된 기도제목이 없어요.');
+      return;
+    }
+    S.prayersCache[S.cellId] = list;
+    S.prayers = list;
+    saveCellPrayers(S.cellId);
+    render();
+    toast('지난 주일 기도제목 ' + added + '건을 불러왔어요.');
   }
 
   /* ---------------- 기도 탭 ---------------- */
@@ -806,6 +1013,7 @@
       var arr = S.prayersCache[id] || [];
       arr.forEach(function (p) {
         if (p.status !== status) return;
+        if (!p.content || !p.content.trim()) return;
         if (memberId && p.member_id !== memberId) return;
         if (weekFilter && prayerWeekOf(p) !== weekFilter) return;
         list.push(p);
@@ -819,6 +1027,9 @@
     var answered = p.status === 'answered';
     var name = prayerName(p);
     var cellLabel = p.cell_id === S.cellId ? null : ((cellOf(p.cell_id) || {}).leader_name || '') + ' 셀';
+    var pm = findMember(p.cell_id, p.member_id);
+    var metaAva = pm ? avatarHTML(pm, 'ava-meta') : '';
+    var urgentBadge = prayerWeeksEnabled() && p.urgent ? '<span class="urgent-badge">긴급</span>' : '';
     var weekBadge = '';
     if (prayerWeeksEnabled()) {
       var wk = prayerWeekOf(p);
@@ -830,7 +1041,7 @@
       '</button>' +
       '<div class="prayer-body">' +
         '<p class="prayer-text' + (answered ? ' is-answered' : '') + '">' + esc(p.content) + '</p>' +
-        '<p class="prayer-meta">' + weekBadge + esc(name) + ' · ' + formatDay(p.created_at) + (cellLabel ? ' · ' + esc(cellLabel) : '') + '</p>' +
+        '<p class="prayer-meta">' + urgentBadge + weekBadge + metaAva + esc(name) + ' · ' + formatDay(p.created_at) + (cellLabel ? ' · ' + esc(cellLabel) : '') + '</p>' +
       '</div>' +
       '<div class="prayer-actions">' +
         '<button type="button" class="btn btn-ghost icon-btn" aria-label="' + esc(name) + ' 기도제목 수정" data-act="edit-prayer" data-id="' + esc(p.id) + '">' + ic('pencil') + '</button>' +
@@ -876,8 +1087,9 @@
     html += '<div role="group" aria-label="셀원" class="chips">' +
       '<button type="button" class="pill' + (!S.memberFilter ? ' is-selected' : '') + '" aria-pressed="' + (!S.memberFilter) + '" aria-label="셀원 전체" data-act="member" data-id="">전체</button>' +
       activeMembers.map(function (m) {
-        return '<button type="button" class="pill' + (S.memberFilter === m.id ? ' is-selected' : '') + '" aria-pressed="' + (S.memberFilter === m.id) + '" data-act="member" data-id="' + esc(m.id) + '">' +
-          (m.birth_year ? esc(m.birth_year) + ' ' : '') + esc(displayName({ name: m.name, birth_year: null })) + '</button>';
+        var av = avatarHTML(m, 'ava-chip');
+        return '<button type="button" class="pill' + (S.memberFilter === m.id ? ' is-selected' : '') + (av ? ' has-ava' : '') + '" aria-pressed="' + (S.memberFilter === m.id) + '" data-act="member" data-id="' + esc(m.id) + '">' +
+          av + '<span>' + (m.birth_year ? esc(m.birth_year) + ' ' : '') + esc(displayName({ name: m.name, birth_year: null })) + '</span></button>';
       }).join('') +
       '</div>';
 
@@ -940,7 +1152,7 @@
         var weeks = s.present + s.online + s.absent;
         var rate = percent(s.present, weeks);
         return '<li class="rate-row">' +
-          '<div class="flex-between">' + memberNameHTML(m) +
+          '<div class="flex-between"><div class="who">' + avatarHTML(m, 'ava-row') + '<span class="min-w-0">' + memberNameHTML(m) + '</span></div>' +
             '<div class="text-right"><p class="bold tabular">' + (weeks ? rate + '%' : '기록 없음') + '</p>' +
             (weeks > 0 ? '<p class="tiny muted tabular">출석 ' + s.present + ' · 온라인 ' + s.online + ' · 결석 ' + s.absent + '</p>' : '') +
             '</div>' +
@@ -988,9 +1200,11 @@
   function inlineEditHTML(m) {
     var yearField = hidesBirthYear() ? '' :
       '<label class="field">출생연도<input class="input" name="year" inputmode="numeric" maxlength="4" autocomplete="off" value="' + esc(m.birth_year || '') + '" placeholder="예: 94"></label>';
+    var phoneField = cardUiEnabled() ?
+      '<label class="field">전화번호<input class="input" name="phone" inputmode="tel" maxlength="20" autocomplete="off" value="' + esc(m.phone || '') + '" placeholder="숫자만 입력해도 돼요"></label>' : '';
     return '<form class="inline-form" data-member-form="' + esc(m.id) + '">' +
       '<label class="field">이름<input class="input" name="name" maxlength="20" autocomplete="off" value="' + esc(m.name === '?' ? '' : m.name) + '" placeholder="이름"></label>' +
-      yearField +
+      yearField + phoneField +
       '<label class="checkrow"><input type="checkbox" name="resting"' + (m.is_resting ? ' checked' : '') + '> 휴식 중(출석 명단에서 숨김)</label>' +
       '<p class="error-text" hidden></p>' +
       '<div class="grid2"><button type="button" class="btn btn-secondary" data-act="cancel-member">취소</button><button type="submit" class="btn btn-primary">저장</button></div>' +
@@ -1004,8 +1218,12 @@
       '<h2 id="roster-title" class="section-title">명단 <span class="muted">' + S.members.length + '명</span></h2>' +
       '<ul class="card-list pad">' + S.members.map(function (m) {
         var dn = displayName(m);
+        var phone = m.phone ? String(m.phone).trim() : '';
         return '<li class="roster-row">' +
-          '<div class="flex-between">' + memberNameHTML(m) +
+          '<div class="flex-between"><div class="who">' + avatarHTML(m, 'ava-row') +
+            '<div class="min-w-0">' + memberNameHTML(m) +
+              (phone ? '<a class="row-phone" href="tel:' + esc(telHref(phone)) + '" aria-label="' + esc(dn) + '에게 전화">' + esc(phone) + '</a>' : '') +
+            '</div></div>' +
             '<button type="button" class="btn btn-ghost icon-btn" aria-label="' + esc(dn) + ' 명단 수정" data-act="edit-member" data-id="' + esc(m.id) + '">' + ic('pencil') + '</button>' +
           '</div>' +
           (S.editingMember === m.id ? inlineEditHTML(m) : '') +
@@ -1067,6 +1285,7 @@
    * ====================================================================== */
   async function switchTab(v) {
     if (S.tab === v) return;
+    await flushAllCardPrayers();
     S.tab = v;
     S.editingMember = null;
     S.openDate = null;
@@ -1076,6 +1295,7 @@
   }
 
   async function changeCell(cid) {
+    await flushAllCardPrayers();
     closeSheet();
     await openCell(cid);
     await afterChange();
@@ -1228,7 +1448,7 @@
     var head = '[기도제목] ' + formatSunday(S.prayerDate) + (m ? ' · ' + displayName(m) : '') + '\n' + groupReportLabel(S.cell) + ' / ' + S.cell.leader_name + ' 셀';
     var lines = rows.map(function (p) {
       var body = p.content ? p.content.trim() : '';
-      return prayerName(p) + ': ' + body;
+      return prayerName(p) + (p.urgent ? ' [긴급]' : '') + ': ' + body;
     });
     return head + '\n\n' + (lines.length ? lines.join('\n') : '진행 중인 기도제목이 없습니다.');
   }
@@ -1326,6 +1546,7 @@
     var yearEl = form.querySelector('[name="year"]');
     var yearRaw = yearEl ? yearEl.value : '';
     var resting = !!form.querySelector('[name="resting"]').checked;
+    var phoneEl = form.querySelector('[name="phone"]');
     var errEl = form.querySelector('.error-text');
     var parsed;
     if (hidesBirthYear()) {
@@ -1346,6 +1567,17 @@
       }
     }
     S.roster[id] = { name: parsed.name, birth_year: parsed.birth_year, needs_check: parsed.needs_check, is_resting: resting };
+    if (phoneEl) {
+      var rawPhone = String(phoneEl.value || '').trim();
+      var digits = rawPhone.replace(/[^0-9]/g, '');
+      if (rawPhone && !/^[0-9]{9,11}$/.test(digits)) {
+        errEl.hidden = false;
+        errEl.textContent = '전화번호는 숫자 9~11자리로 입력해 주세요.';
+        return;
+      }
+      S.roster[id].phone = digits.length === 11 ? digits.slice(0, 3) + '-' + digits.slice(3, 7) + '-' + digits.slice(7)
+        : (digits.length === 10 ? digits.slice(0, 3) + '-' + digits.slice(3, 6) + '-' + digits.slice(6) : null);
+    }
     lsSet(K.roster + S.cellId, S.roster);
     S.members = getMembers(S.cellId);
     S.editingMember = null;
@@ -1498,6 +1730,8 @@
       case 'prayer-next-week': S.prayerDate = addWeeks(S.prayerDate, 1); if (prayerWeeksEnabled()) S.date = S.prayerDate; render(); break;
       case 'prayer-this-week': S.prayerDate = upcomingSunday(); if (prayerWeeksEnabled()) S.date = S.prayerDate; render(); break;
       case 'copy-prayer-topics': copyPrayerTopics(); break;
+      case 'carry-attendance': carryAttendance(); break;
+      case 'carry-prayer': carryPrayer(); break;
       case 'status': setStatus(el.getAttribute('data-id'), el.getAttribute('data-status')); break;
       case 'mark-all': markAllFlow(); break;
       case 'reset': resetFlow(); break;
@@ -1556,11 +1790,30 @@
       if (saveAttTimer) clearTimeout(saveAttTimer);
       saveAttTimer = setTimeout(function () { saveAttendance(); }, 250);
     }
+    var nid = t.getAttribute('data-note');
+    if (nid) {
+      // 카드형 출석의 특이사항도 같은 자리(att[날짜][셀원].r)에 저장한다(기존 결석 사유와 호환).
+      var nmap = S.att[S.date] || (S.att[S.date] = {});
+      var ncur = nmap[nid] || { s: null, r: '' };
+      ncur.r = t.value;
+      nmap[nid] = ncur;
+      S.att[S.date] = nmap;
+      if (saveAttTimer) clearTimeout(saveAttTimer);
+      saveAttTimer = setTimeout(function () { saveAttendance(); }, 250);
+    }
+    var pid = t.getAttribute('data-card-prayer');
+    if (pid) {
+      cardPrayerPending[pid] = t.value;
+      if (cardPrayerTimers[pid]) clearTimeout(cardPrayerTimers[pid]);
+      cardPrayerTimers[pid] = setTimeout(function () { flushCardPrayer(pid); }, 450);
+    }
   }
   function onChange(e) {
     var t = e.target;
     if (!t || !t.getAttribute) return;
-    if (t.getAttribute('data-reason') != null) saveAttendance();
+    if (t.getAttribute('data-reason') != null || t.getAttribute('data-note') != null) saveAttendance();
+    var uid = t.getAttribute('data-urgent');
+    if (uid != null) toggleCardUrgent(uid, !!t.checked);
   }
 
   document.addEventListener('click', onClick);
