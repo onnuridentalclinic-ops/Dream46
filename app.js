@@ -191,6 +191,10 @@
     t.setUTCDate(t.getUTCDate() + ((7 - t.getUTCDay()) % 7));
     return t.toISOString().slice(0, 10);
   }
+  // 출석 탭의 기준 주일. prayer_weeks 셀(임현우 셀)은 기도 탭과 똑같이 '다가오는 주일'을 쓴다.
+  function attendanceSunday() {
+    return prayerWeeksEnabled() ? upcomingSunday() : recentSunday();
+  }
   // 기도제목의 주일: 저장된 week 값, 없으면(구버전·백업) 작성일 기준 그 주의 주일.
   function prayerWeekOf(p) {
     if (!p) return null;
@@ -435,6 +439,8 @@
   }
 
   async function openCell(cid) {
+    var prevCell = S.cell;
+    var prevDate = S.date;
     S.cellId = cid;
     S.cell = cellOf(cid);
     S.roster = lsGet(K.roster + cid, {});
@@ -449,6 +455,15 @@
     S.prayerDate = upcomingSunday();
     S.lastPrayerAnchor = S.prayerDate;
     S.prayerAllWeeks = false;
+    // prayer_weeks 셀은 출석 탭 기본 주일도 기도 탭과 같은 '다가오는 주일'로 맞춘다.
+    if (prayerWeeksEnabled()) {
+      S.date = S.prayerDate;
+      S.lastSunday = S.date;
+    } else if (prevCell && prevCell.prayer_weeks && prevDate === upcomingSunday()) {
+      // 다른 셀로 바꿀 때는 그 셀의 기존 기본값(최근 지난 주일)으로 되돌린다.
+      S.date = recentSunday();
+      S.lastSunday = S.date;
+    }
     await ensureCellPrayers(cid);
     S.prayers = S.prayersCache[cid] || [];
     if (S.isAdmin) lsSet(K.lastCell, cid);
@@ -695,7 +710,7 @@
   }
 
   function dateNavHTML() {
-    var ts = recentSunday();
+    var ts = attendanceSunday();
     return '<nav aria-label="날짜 이동" class="datenav">' +
       '<button type="button" class="btn btn-outline icon-btn" aria-label="이전 주" data-act="prev-week">' + ic('chevron-left') + '</button>' +
       '<p aria-live="polite" class="datenav-center"><span class="datenav-date">' + formatSunday(S.date) + '</span>' +
@@ -1450,18 +1465,24 @@
 
   function refreshSunday() {
     if (!S.session) return;
-    var ts = recentSunday();
-    if (S.date === S.lastSunday) {
+    var ts = attendanceSunday();
+    var rerender = false;
+    if (S.date === S.lastSunday && S.date !== ts) {
       S.date = ts;
-      if (S.tab === 'attendance') render();
+      if (S.tab === 'attendance') rerender = true;
     }
     S.lastSunday = ts;
     var us = upcomingSunday();
     if (S.lastPrayerAnchor && S.prayerDate === S.lastPrayerAnchor && us !== S.lastPrayerAnchor) {
       S.prayerDate = us;
-      if (S.tab === 'prayer' && prayerWeeksEnabled()) render();
+      if (prayerWeeksEnabled()) {
+        // prayer_weeks 셀은 출석 탭 주일도 같이 넘어간다.
+        if (S.date === S.lastSunday && S.date !== us) S.date = us;
+        if (S.tab === 'attendance' || S.tab === 'prayer') rerender = true;
+      }
     }
     S.lastPrayerAnchor = us;
+    if (rerender) render();
   }
 
   /* ======================================================================
@@ -1484,12 +1505,12 @@
         if (req && typeof req.onConfirm === 'function') req.onConfirm();
         break;
       }
-      case 'prev-week': S.date = addWeeks(S.date, -1); render(); break;
-      case 'next-week': S.date = addWeeks(S.date, 1); render(); break;
-      case 'this-week': S.date = recentSunday(); render(); break;
-      case 'prayer-prev-week': S.prayerAllWeeks = false; S.prayerDate = addWeeks(S.prayerDate, -1); render(); break;
-      case 'prayer-next-week': S.prayerAllWeeks = false; S.prayerDate = addWeeks(S.prayerDate, 1); render(); break;
-      case 'prayer-this-week': S.prayerAllWeeks = false; S.prayerDate = upcomingSunday(); render(); break;
+      case 'prev-week': S.date = addWeeks(S.date, -1); if (prayerWeeksEnabled()) { S.prayerDate = S.date; S.prayerAllWeeks = false; } render(); break;
+      case 'next-week': S.date = addWeeks(S.date, 1); if (prayerWeeksEnabled()) { S.prayerDate = S.date; S.prayerAllWeeks = false; } render(); break;
+      case 'this-week': S.date = attendanceSunday(); if (prayerWeeksEnabled()) { S.prayerDate = S.date; S.prayerAllWeeks = false; } render(); break;
+      case 'prayer-prev-week': S.prayerAllWeeks = false; S.prayerDate = addWeeks(S.prayerDate, -1); if (prayerWeeksEnabled()) S.date = S.prayerDate; render(); break;
+      case 'prayer-next-week': S.prayerAllWeeks = false; S.prayerDate = addWeeks(S.prayerDate, 1); if (prayerWeeksEnabled()) S.date = S.prayerDate; render(); break;
+      case 'prayer-this-week': S.prayerAllWeeks = false; S.prayerDate = upcomingSunday(); if (prayerWeeksEnabled()) S.date = S.prayerDate; render(); break;
       case 'prayer-week-mode': S.prayerAllWeeks = el.getAttribute('data-mode') === 'all'; render(); break;
       case 'copy-prayer-topics': copyPrayerTopics(); break;
       case 'status': setStatus(el.getAttribute('data-id'), el.getAttribute('data-status')); break;
@@ -1512,7 +1533,7 @@
       case 'pick-cell': changeCell(Number(el.getAttribute('data-cell'))); break;
       case 'toggle-date': { var d = el.getAttribute('data-date'); S.openDate = S.openDate === d ? null : d; render(); break; }
       case 'copy-date': copyDateReport(el.getAttribute('data-date')); break;
-      case 'edit-date': S.date = el.getAttribute('data-date'); S.tab = 'attendance'; render(); window.scrollTo(0, 0); break;
+      case 'edit-date': S.date = el.getAttribute('data-date'); if (prayerWeeksEnabled()) { S.prayerDate = S.date; S.prayerAllWeeks = false; } S.tab = 'attendance'; render(); window.scrollTo(0, 0); break;
       case 'delete-date': askDeleteDate(el.getAttribute('data-date')); break;
       case 'edit-member': S.editingMember = el.getAttribute('data-id'); render(); break;
       case 'cancel-member': S.editingMember = null; render(); break;
