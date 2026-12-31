@@ -1,9 +1,9 @@
-/* 셀 출석·기도제목 — Service Worker v2 (완전 오프라인 프리캐시)
+/* 셀 출석·기도제목 — Service Worker v3 (완전 오프라인 프리캐시)
  *  - 설치 즉시 앱 셸(HTML/CSS/JS/암호문 번들/매니페스트/아이콘) 전부를 캐시에 저장한다.
  *  - 첫 1회 접속·설치 이후에는 인터넷 없이도 재열림·복호화·저장·새로고침이 동작한다.
  *  - 이전 v1(dream46-*) 캐시는 activate 시 자동 삭제한다.
  */
-var VERSION = 'cell-attendance-pwa-v2';
+var VERSION = 'cell-attendance-pwa-v3';
 var CORE = [
   './',
   './index.html',

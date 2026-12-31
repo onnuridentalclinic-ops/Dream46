@@ -170,6 +170,16 @@
 
   /* ---------------- cell-logic 포팅 ---------------- */
   function isUnknownName(name) { return String(name == null ? '' : name).replace(/\?/g, '').trim() === ''; }
+  // 셀 번들에 hide_year:true 가 있는 셀(임현우 셀)은 이름 옆 출생연도 숫자를 표시하지 않는다.
+  function hidesBirthYear() { return !!(S.cell && S.cell.hide_year); }
+  // 셀 번들에 group_display 가 있으면 상단 헤더는 그 표기를 그대로 쓴다(임현우 셀: '시온 중그룹(권봉준)').
+  function groupHeaderLabel(cell) {
+    return cell && cell.group_display ? cell.group_display : (cell.group_name + ' · ' + cell.id + '번');
+  }
+  // 보고서 문구에는 중그룹명을 쓴다(group_display 가 있으면 그 값).
+  function groupReportLabel(cell) {
+    return cell && cell.group_display ? cell.group_display : cell.group_name;
+  }
   function displayName(m) {
     if (!isUnknownName(m.name)) return m.name;
     return m.birth_year ? '이름 미확인(' + m.birth_year + ')' : '이름 미확인';
@@ -220,7 +230,7 @@
     }
     var lines = [
       '[출석 보고] ' + formatSunday(date),
-      cell.group_name + ' / ' + cell.leader_name + ' 셀',
+      groupReportLabel(cell) + ' / ' + cell.leader_name + ' 셀',
       '출석 ' + t.present + ' / ' + t.total + '명 (' + t.rate + '%)',
       '',
       '출석 ' + t.present + '명: ' + names('present'),
@@ -236,7 +246,7 @@
       prayers.filter(function (p) { return p.member_id === m.id && p.content && p.content.trim(); })
         .forEach(function (p) { blocks.push(prayerBlock(displayName(m), p)); });
     });
-    var head = '[기도제목] ' + formatSunday(date) + '\n' + cell.group_name + ' / ' + cell.leader_name + ' 셀';
+    var head = '[기도제목] ' + formatSunday(date) + '\n' + groupReportLabel(cell) + ' / ' + cell.leader_name + ' 셀';
     return [head].concat(blocks.length ? blocks : ['입력된 기도제목이 없습니다.']).join('\n\n');
   }
   function prayerListReport(title, prayers) {
@@ -295,7 +305,12 @@
   function getMembers(cid) {
     var base = S.allMembers.filter(function (m) { return m.cell_id === cid; }).sort(function (a, b) { return a.sort_order - b.sort_order; });
     var ov = (cid === S.cellId) ? S.roster : lsGet(K.roster + cid, {});
-    return base.map(function (m) { return ov && ov[m.id] ? Object.assign({}, m, ov[m.id]) : Object.assign({}, m); });
+    var hide = !!(cellOf(cid) && cellOf(cid).hide_year);
+    return base.map(function (m) {
+      var out = ov && ov[m.id] ? Object.assign({}, m, ov[m.id]) : Object.assign({}, m);
+      if (hide) out.birth_year = null;
+      return out;
+    });
   }
   function findMember(cellId, memberId) {
     var list = (cellId === S.cellId) ? S.members : getMembers(cellId);
@@ -642,7 +657,7 @@
     var html = '<div class="container">';
     if (S.tab !== 'prayer') {
       html += '<header class="app-header"><div class="min-w-0">' +
-        '<p class="muted-sm">' + esc(cell.group_name) + ' · ' + cell.id + '번</p>' +
+        '<p class="muted-sm">' + esc(groupHeaderLabel(cell)) + '</p>' +
         '<h1 class="h1">' + esc(cell.leader_name) + ' 셀</h1></div>' +
         (S.isAdmin ? '<button type="button" class="btn btn-secondary" data-act="cell-picker">셀 바꾸기</button>' : '') +
         '</header>';
@@ -677,7 +692,7 @@
   function memberNameHTML(m) {
     var dn = displayName(m);
     var out = '<span class="mname"><span class="nm">' + esc(dn) + '</span>';
-    if (m.birth_year && !isUnknownName(m.name)) out += '<span class="yr">' + esc(m.birth_year) + '</span>';
+    if (m.birth_year && !hidesBirthYear() && !isUnknownName(m.name)) out += '<span class="yr">' + esc(m.birth_year) + '</span>';
     if (m.needs_check) out += '<span class="badge-check">확인필요</span>';
     return out + '</span>';
   }
@@ -782,7 +797,7 @@
     html += '<header>' +
       '<h1 class="h1-lg">' + (S.isAdmin ? '드림공동체 ' + S.cells.length + '셀' : esc(S.cell.leader_name) + ' 셀 기도제목') + '</h1>' +
       '<p class="muted-sm mt-0.5">목동 지구촌교회 드림공동체 · ' +
-        (S.isAdmin ? groupCountNum + '개 중그룹 · ' + S.cells.length + '셀 ' + memberTotal + '명' : esc(S.cell.group_name) + ' 중그룹 · ' + S.cell.member_count + '명') +
+        (S.isAdmin ? groupCountNum + '개 중그룹 · ' + S.cells.length + '셀 ' + memberTotal + '명' : (S.cell.group_display ? esc(S.cell.group_display) : esc(S.cell.group_name) + ' 중그룹') + ' · ' + S.cell.member_count + '명') +
       '</p>' +
       '<p class="caution">' + ic('lock') + '기도제목은 개인정보이므로 외부 공유 금지</p>' +
       '</header>';
@@ -802,7 +817,7 @@
       '<button type="button" class="pill' + (!S.memberFilter ? ' is-selected' : '') + '" aria-pressed="' + (!S.memberFilter) + '" aria-label="셀원 전체" data-act="member" data-id="">전체</button>' +
       activeMembers.map(function (m) {
         return '<button type="button" class="pill' + (S.memberFilter === m.id ? ' is-selected' : '') + '" aria-pressed="' + (S.memberFilter === m.id) + '" data-act="member" data-id="' + esc(m.id) + '">' +
-          esc(m.birth_year || '') + ' ' + esc(displayName({ name: m.name, birth_year: null })) + '</button>';
+          (m.birth_year ? esc(m.birth_year) + ' ' : '') + esc(displayName({ name: m.name, birth_year: null })) + '</button>';
       }).join('') +
       '</div>';
 
@@ -907,9 +922,11 @@
 
   /* ---------------- 관리 탭 ---------------- */
   function inlineEditHTML(m) {
+    var yearField = hidesBirthYear() ? '' :
+      '<label class="field">출생연도<input class="input" name="year" inputmode="numeric" maxlength="4" autocomplete="off" value="' + esc(m.birth_year || '') + '" placeholder="예: 94"></label>';
     return '<form class="inline-form" data-member-form="' + esc(m.id) + '">' +
       '<label class="field">이름<input class="input" name="name" maxlength="20" autocomplete="off" value="' + esc(m.name === '?' ? '' : m.name) + '" placeholder="이름"></label>' +
-      '<label class="field">출생연도<input class="input" name="year" inputmode="numeric" maxlength="4" autocomplete="off" value="' + esc(m.birth_year || '') + '" placeholder="예: 94"></label>' +
+      yearField +
       '<label class="checkrow"><input type="checkbox" name="resting"' + (m.is_resting ? ' checked' : '') + '> 휴식 중(출석 명단에서 숨김)</label>' +
       '<p class="error-text" hidden></p>' +
       '<div class="grid2"><button type="button" class="btn btn-secondary" data-act="cancel-member">취소</button><button type="submit" class="btn btn-primary">저장</button></div>' +
@@ -1221,14 +1238,27 @@
   function handleMemberForm(form) {
     var id = form.getAttribute('data-member-form');
     var nameRaw = form.querySelector('[name="name"]').value;
-    var yearRaw = form.querySelector('[name="year"]').value;
+    var yearEl = form.querySelector('[name="year"]');
+    var yearRaw = yearEl ? yearEl.value : '';
     var resting = !!form.querySelector('[name="resting"]').checked;
     var errEl = form.querySelector('.error-text');
-    var parsed = parseMemberInput(nameRaw, yearRaw);
-    if (!parsed) {
-      errEl.hidden = false;
-      errEl.textContent = '출생연도는 두 자리(예: 94) 또는 네 자리로 입력해 주세요.';
-      return;
+    var parsed;
+    if (hidesBirthYear()) {
+      // 출생연도를 쓰지 않는 셀: 이름만 저장하고, 연도가 없다는 이유로 「확인필요」가 붙지 않게 한다.
+      var cleaned = String(nameRaw || '').replace(/\?/g, '').trim();
+      if (!cleaned) {
+        errEl.hidden = false;
+        errEl.textContent = '이름을 입력해 주세요.';
+        return;
+      }
+      parsed = { name: cleaned, birth_year: null, needs_check: String(nameRaw || '').indexOf('?') !== -1 };
+    } else {
+      parsed = parseMemberInput(nameRaw, yearRaw);
+      if (!parsed) {
+        errEl.hidden = false;
+        errEl.textContent = '출생연도는 두 자리(예: 94) 또는 네 자리로 입력해 주세요.';
+        return;
+      }
     }
     S.roster[id] = { name: parsed.name, birth_year: parsed.birth_year, needs_check: parsed.needs_check, is_resting: resting };
     lsSet(K.roster + S.cellId, S.roster);
