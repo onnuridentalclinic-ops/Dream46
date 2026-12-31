@@ -187,14 +187,14 @@ select.input { appearance: none; -webkit-appearance: none; padding-right: 32px;
 .att-dot.is-present { background: var(--present); border-color: transparent; }
 .att-dot.is-online { background: var(--online); border-color: transparent; }
 .att-dot.is-absent { background: var(--absent); border-color: transparent; }
-.att-btns { display: flex; gap: 6px; }
+.att-btns { display: flex; gap: 5px; }
 .status-btn {
-  width: 44px; height: 44px; min-width: 44px; border-radius: 999px; font-size: 16px; font-weight: 700;
-  background: var(--chip); color: var(--chip-foreground);
+  height: 44px; min-height: 44px; padding: 0 12px; border-radius: 999px; font-size: 13px; font-weight: 700;
+  white-space: nowrap; background: var(--chip); color: var(--chip-foreground);
   display: inline-flex; align-items: center; justify-content: center;
   transition: background-color .15s ease, transform .06s ease;
 }
-@media (min-width: 360px) { .status-btn { width: 48px; height: 48px; min-width: 48px; } }
+@media (min-width: 390px) { .status-btn { padding: 0 15px; font-size: 14px; } }
 .status-btn:active { transform: scale(.95); }
 .status-btn.is-present { background: var(--present); color: var(--status-foreground); }
 .status-btn.is-online { background: var(--online); color: var(--status-foreground); }
@@ -204,6 +204,7 @@ select.input { appearance: none; -webkit-appearance: none; padding-right: 32px;
 .mname .nm { font-weight: 600; }
 .mname .yr { font-size: 14px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
 .badge-check { background: var(--caution); color: var(--caution-foreground); font-size: 11px; font-weight: 700; border-radius: 6px; padding: 2px 6px; line-height: 1.3; }
+.week-badge { display: inline-block; margin-right: 6px; background: var(--chip); color: var(--chip-foreground); font-size: 12px; font-weight: 700; border-radius: 6px; padding: 1px 7px; line-height: 1.4; font-variant-numeric: tabular-nums; }
 
 /* ---------- prayer ---------- */
 .caution { margin-top: 8px; display: flex; align-items: center; gap: 8px; border-radius: 12px; background: var(--caution); color: var(--caution-foreground); padding: 10px 12px; font-size: 14px; font-weight: 600; }
