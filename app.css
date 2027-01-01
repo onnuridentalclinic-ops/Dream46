@@ -130,6 +130,12 @@ img { display: block; max-width: 100%; }
 .btn.h14 .ic { width: 20px; height: 20px; }
 .icon-btn { width: 44px; min-width: 44px; height: 44px; padding: 0; border-radius: 12px; }
 .icon-btn .ic { width: 20px; height: 20px; }
+/* v17: 헤더 우측 '셀 변경' 아웃라인 pill 버튼(일반 셀 입장) */
+.btn.cell-switch-btn {
+  flex: none; height: 38px; min-height: 38px; padding: 0 12px; border-radius: 999px;
+  gap: 5px; font-size: 13px; font-weight: 700; color: var(--primary);
+}
+.btn.cell-switch-btn .ic { width: 15px; height: 15px; }
 
 /* ---------- inputs ---------- */
 .input {

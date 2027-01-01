@@ -96,6 +96,7 @@
     check: '<path d="M20 6 9 17l-5-5"/>',
     share: '<path d="M12 15V4"/><path d="m8 7 4-4 4 4"/><path d="M8 11H6a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7a2 2 0 0 0-2-2h-2"/>',
     logout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/>',
+    'arrow-left-right': '<path d="M8 3 4 7l4 4"/><path d="M4 7h16"/><path d="m16 21 4-4-4-4"/><path d="M20 17H4"/>',
     user: '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>'
   };
 
@@ -951,7 +952,9 @@
       html += '<header class="app-header"><div class="min-w-0">' +
         '<p class="muted-sm">' + esc(groupHeaderLabel(cell)) + '</p>' +
         '<h1 class="h1">' + esc(cell.leader_name) + ' 셀</h1></div>' +
-        (S.isAdmin ? '<button type="button" class="btn btn-secondary" data-act="cell-picker">셀 바꾸기</button>' : '') +
+        (S.isAdmin
+          ? '<button type="button" class="btn btn-secondary" data-act="cell-picker">셀 바꾸기</button>'
+          : '<button type="button" class="btn btn-outline cell-switch-btn" data-act="switch-cell">' + ic('arrow-left-right') + '셀 변경</button>') +
         '</header>';
     }
     if (S.tab === 'attendance' || S.tab === 'combined') html += dateNavHTML();
@@ -2040,6 +2043,20 @@
     toast('데이터를 복원했어요.');
   }
 
+  // v17: 일반 셀 입장에서 헤더의 '셀 변경' 버튼 — 확인 후 입장 화면으로 돌아가 다른 셀 비밀번호를 받는다.
+  // 기기에 저장된 출석·기도제목(localStorage)은 logout()이 건드리지 않으므로 그대로 남는다. 보내지 않은 입력은 먼저 저장한다.
+  function askSwitchCell() {
+    openConfirm({
+      title: '다른 셀을 선택할까요?',
+      description: '입장 화면으로 돌아가요. 다른 셀의 공통 비밀번호를 입력하면 그 셀로 들어가요. 이 기기에 저장한 출석·기도제목은 지워지지 않고 그대로 남아요.',
+      confirmLabel: '셀 변경',
+      onConfirm: function () {
+        if (saveAttTimer) { clearTimeout(saveAttTimer); saveAttTimer = null; saveAttendance(); }
+        flushAllCardPrayers().then(function () { logout(false); }, function () { logout(false); });
+      }
+    });
+  }
+
   function askLogout() {
     openConfirm({
       title: '로그아웃할까요?',
@@ -2278,6 +2295,7 @@
       case 'delete-prayer': askDeletePrayer(el.getAttribute('data-id')); break;
       case 'copy-list': copyPrayerList(); break;
       case 'cell-picker': openCellPicker(); break;
+      case 'switch-cell': askSwitchCell(); break;
       case 'pick-cell': changeCell(Number(el.getAttribute('data-cell'))); break;
       case 'toggle-date': { var d = el.getAttribute('data-date'); S.openDate = S.openDate === d ? null : d; render(); break; }
       case 'copy-date': copyDateReport(el.getAttribute('data-date')); break;
