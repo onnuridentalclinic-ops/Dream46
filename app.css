@@ -282,6 +282,9 @@ select.input { appearance: none; -webkit-appearance: none; padding-right: 32px;
 .pw-input { height: 56px; border-radius: 16px; padding: 0 56px 0 16px; font-size: 18px; }
 .pw-input:disabled { opacity: .6; }
 .pw-eye { position: absolute; right: 6px; top: 6px; color: var(--muted-foreground); }
+.pw-input.is-shake { animation: shake .32s ease; }
+/* v15: 기도제목 잠금 해제 모달의 16자/20자 비밀번호 입력칸 (숫자 전용 스타일 대신 공통 비밀번호 입력칸 사용) */
+#unlockForm .pw-wrap { margin-bottom: 8px; }
 .gate-msg { margin-top: 8px; font-size: 14px; font-weight: 500; min-height: 21px; color: var(--destructive); }
 .gate-submit { margin-top: 16px; height: 56px; min-height: 56px; border-radius: 16px; font-size: 16px; }
 

@@ -2,17 +2,19 @@
  *
  * 보안 구조
  *  - window.__CELL_BUNDLE__(bundle.js)에는 46개 셀 + 관리자 데이터가 각각
- *    PBKDF2-SHA256(솔트, 150,000회) + AES-256-GCM 으로 암호화된 암호문만 들어 있다.
+ *    PBKDF2-SHA256(솔트, 반복 횟수는 번들 메타: 기본 150,000회 / 2번 셀 600,000회) + AES-256-GCM 으로 암호화된 암호문만 들어 있다.
  *  - 비밀번호가 맞아 해당 번들이 복호화되기 전에는 명단·출석·기도제목이 메모리·DOM 어디에도 없다.
  *  - 일반 셀 세션은 자기 셀 번들만 복호화되며, 셀 전환·전체/중그룹 필터는 렌더되지 않는다.
  *  - 관리자 세션은 46셀 전체 번들을 복호화해 셀 전환·전체/현재 셀/중그룹 필터를 모두 쓴다.
  *  - 5회 연속 오답 → 5분 잠금(localStorage 유지), 세션 30일 만료, 로그아웃 시 메모리 초기화.
  *  - 새로 쓰는 출석·기도제목은 기기 localStorage에 저장. 기도제목 본문은 세션에서 받은
  *    셀별 dataKey로 AES-256-GCM 암호화해서 저장한다.
- *  - 카드형 셀에 prayer_lock(개별 4자리 PIN 래핑)이 있으면: 셀원마다 랜덤 memberKey를
- *    본인 PIN(PBKDF2-SHA256)과 셀리더 마스터(dataKey)로 이중 래핑해 번들 암호문 안에 두고,
+ *  - 카드형 셀에 prayer_lock(개별 비밀번호 래핑)이 있으면: 셀원마다 랜덤 memberKey를
+ *    본인 전용 16자 비밀번호(PBKDF2-SHA256, 600,000회)와 셀리더 20자 마스터 비밀번호(dataKey)로 이중 래핑해 번들 암호문 안에 두고,
  *    기도제목 본문은 memberKey로만 AES-256-GCM 암호화해 저장한다. 기본은 전원 잠김,
- *    본인 PIN으로 그 카드만, 셀리더 비밀번호 재입력으로 9명 전체를 연다.
+ *    본인 비밀번호로 그 카드만, 셀리더 마스터 재입력으로 9명 전체를 연다.
+ *  - 비밀번호 연속 오답은 UI 지수 백오프(3회 5초 → 4회 15초 → 5회 30초 → 6회+ 60초)로 입력을 잠시 막는다
+ *    (로그인 게이트는 그에 더해 5회 오답부터 5분 잠금).
  */
 (function () {
   'use strict';
@@ -31,7 +33,8 @@
     lastCell: 'dc.v1.lastCell',
     att: 'dc.v1.att.',
     prayers: 'dc.v1.prayers.',
-    roster: 'dc.v1.roster.'
+    roster: 'dc.v1.roster.',
+    unlockBackoff: 'dc.v1.unlockBackoff'
   };
 
   var STATUSES = [
@@ -197,6 +200,7 @@
   var gateTimer = null;
   var saveAttTimer = null;
   var sheetPayload = null;
+  var unlockTimer = null;
   var cardPrayerTimers = {};
   var cardPrayerPending = {};
 
@@ -329,9 +333,10 @@
   }
 
   /* ---------------- crypto ---------------- */
-  async function deriveBits(password, saltB64) {
+  // 반복 횟수는 엔트리/래핑마다 번들 메타(iter)를 따른다. 없으면 전역 기본값(B.iter).
+  async function deriveBits(password, saltB64, iter) {
     var base = await crypto.subtle.importKey('raw', TE.encode(password), 'PBKDF2', false, ['deriveBits']);
-    return crypto.subtle.deriveBits({ name: 'PBKDF2', salt: b64ToBuf(saltB64), iterations: ITER, hash: 'SHA-256' }, base, 256);
+    return crypto.subtle.deriveBits({ name: 'PBKDF2', salt: b64ToBuf(saltB64), iterations: (iter || ITER), hash: 'SHA-256' }, base, 256);
   }
   async function decryptEntry(bits, entry) {
     var key = await crypto.subtle.importKey('raw', bits, { name: 'AES-GCM' }, false, ['decrypt']);
@@ -339,7 +344,7 @@
     return TD.decode(pt);
   }
   async function attempt(password, kind, id, entry) {
-    var bits = await deriveBits(password, entry.s);
+    var bits = await deriveBits(password, entry.s, entry.iter);
     var text = await decryptEntry(bits, entry);
     return { kind: kind, id: id, bits: bits, text: text };
   }
@@ -414,12 +419,13 @@
     if (!isPrayerReadable(p)) return !!p.enc;
     return !!(p.content && String(p.content).trim());
   }
-  // 본인 4자리 PIN → PBKDF2 → wrap_pin 해제 → memberKey
+  // 본인 16자 비밀번호 → PBKDF2(prayer_key_wrap.pin.iter) → wrap_pin 해제 → memberKey
   async function unlockMemberWithPin(memberId, pin) {
     var wrap = memberWrapOf(memberId);
     if (!wrap || !wrap.pin) return false;
+    var iter = wrap.pin.iter || (S.prayerLock && S.prayerLock.iter) || ITER;
     var bits;
-    try { bits = await deriveBits(pin, wrap.pin.s); } catch (e) { return false; }
+    try { bits = await deriveBits(pin, wrap.pin.s, iter); } catch (e) { return false; }
     var raw;
     try {
       var k = await crypto.subtle.importKey('raw', bits, { name: 'AES-GCM' }, false, ['decrypt']);
@@ -432,15 +438,15 @@
     await decryptRecordsForMember(memberId);
     return true;
   }
-  // 셀리더 비밀번호 재확인(번들 안 leader_check 토큰을 PBKDF2(비밀번호, salt)로 복호화)
+  // 셀리더 비밀번호 재확인(번들 안 leader_check 토큰을 PBKDF2(비밀번호, salt, prayer_lock.iter)로 복호화)
   async function verifyLeaderPassword(pw) {
     var lc = S.prayerLock && S.prayerLock.leader_check;
     if (!lc) return false;
     try {
-      var bits = await deriveBits(pw, lc.s);
+      var bits = await deriveBits(pw, lc.s, (S.prayerLock && S.prayerLock.iter) || ITER);
       var k = await crypto.subtle.importKey('raw', bits, { name: 'AES-GCM' }, false, ['decrypt']);
       var pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64ToBuf(lc.i) }, k, b64ToBuf(lc.c));
-      return TD.decode(pt) === 'cell2-leader-ok-v12';
+      return TD.decode(pt) === 'cell2-leader-ok-v15';
     } catch (e) { return false; }
   }
   // 셀리더 마스터 확인 후 dataKey로 9명의 wrap_leader를 풀어 전체 memberKey를 메모리에 올린다.
@@ -731,6 +737,7 @@
     if (root) root.innerHTML = '';
     document.body.classList.remove('sheet-open');
     sheetPayload = null;
+    stopUnlockTimer();
   }
   function openConfirm(req) {
     sheetPayload = req;
@@ -788,13 +795,17 @@
   function lockSnapshot() {
     var lk = lsGet(K.lock, { n: 0, until: 0 });
     if (!lk || typeof lk !== 'object') lk = { n: 0, until: 0 };
-    if (lk.until && lk.until <= Date.now()) { lk.until = 0; lk.n = 0; lsSet(K.lock, lk); }
+    // 잠금이 풀려도 연속 오답 횟수(n)는 유지한다(3회 5초 → 4회 15초 → 5회 5분 잠금).
+    if (lk.until && lk.until <= Date.now()) { lk.until = 0; lsSet(K.lock, lk); }
     return lk;
   }
   function gateMessage() {
     var lk = lockSnapshot();
-    var sec = Math.ceil((lk.until - Date.now()) / 1000);
-    if (sec > 0) return '여러 번 틀려서 잠시 잠겼어요. ' + formatWait(sec) + ' 뒤에 다시 입력해 주세요.';
+    var ms = lk.until - Date.now();
+    if (ms > 0) {
+      if (ms > 60000) return '여러 번 틀려서 잠시 잠겼어요. ' + formatWait(ms / 1000) + ' 뒤에 다시 입력해 주세요.';
+      return '비밀번호를 여러 번 틀렸어요. ' + formatWait(ms / 1000) + ' 뒤에 다시 시도해 주세요.';
+    }
     if (gate && gate.left != null) return '비밀번호가 맞지 않아요. ' + gate.left + '번 더 틀리면 5분 동안 잠겨요.';
     return '';
   }
@@ -839,7 +850,7 @@
       '<form id="gateForm" class="gate-form" novalidate autocomplete="off">' +
         '<label for="pw" class="gate-label">셀 비밀번호</label>' +
         '<div class="pw-wrap">' +
-          '<input id="pw" name="password" type="password" inputmode="numeric" autocomplete="current-password" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="200" class="input pw-input" aria-describedby="pw-msg" aria-invalid="false">' +
+          '<input id="pw" name="password" type="password" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="200" class="input pw-input" aria-describedby="pw-msg" aria-invalid="false">' +
           '<button type="button" id="pwEye" class="btn btn-ghost icon-btn pw-eye" aria-label="비밀번호 보기">' + ic('eye') + '</button>' +
         '</div>' +
         '<div id="pw-msg" class="gate-msg" role="alert" aria-live="polite"></div>' +
@@ -887,8 +898,14 @@
     input.value = '';
     var cur = lockSnapshot();
     cur.n = (cur.n || 0) + 1;
+    var waitMs = backoffMs(cur.n);
     if (cur.n >= MAX_FAIL) {
       cur.n = 0; cur.until = Date.now() + LOCK_MS;
+      lsSet(K.lock, cur);
+      gate.left = null;
+    } else if (waitMs > 0) {
+      // 3회 5초 · 4회 15초: 짧은 지수 백오프 뒤 다시 시도할 수 있다.
+      cur.until = Date.now() + waitMs;
       lsSet(K.lock, cur);
       gate.left = null;
     } else {
@@ -2042,20 +2059,67 @@
     if (rerender) render();
   }
 
-  /* ---------------- v12: 기도제목 개별 잠금 모달/해제/잠금 ---------------- */
+  /* ---------------- v12+: 기도제목 개별 잠금 모달/해제/잠금 (v15: 16자/20자 비밀번호·지수 백오프) ---------------- */
+  // 오답 지수 백오프(ms): 3회 5초 → 4회 15초 → 5회 30초 → 6회 이상 60초. 연속 오답 수는 성공하면 초기화.
+  function backoffMs(n) {
+    if (n >= 6) return 60000;
+    if (n === 5) return 30000;
+    if (n === 4) return 15000;
+    if (n === 3) return 5000;
+    return 0;
+  }
+  function unlockBackoffSnapshot() {
+    var b = lsGet(K.unlockBackoff, null);
+    if (!b || typeof b !== 'object') b = { n: 0, until: 0 };
+    if (typeof b.n !== 'number' || b.n < 0) b.n = 0;
+    if (typeof b.until !== 'number' || b.until < 0) b.until = 0;
+    // 잠금이 풀려도 연속 오답 횟수는 유지한다(다시 틀리면 한 단계 더 길게).
+    if (b.until && b.until <= Date.now()) b.until = 0;
+    return b;
+  }
+  function unlockWaitSec() {
+    var b = unlockBackoffSnapshot();
+    var ms = b.until - Date.now();
+    return ms > 0 ? Math.ceil(ms / 1000) : 0;
+  }
+  function stopUnlockTimer() { if (unlockTimer) { clearInterval(unlockTimer); unlockTimer = null; } }
+  function unlockBackoffTick() {
+    var form = document.getElementById('unlockForm');
+    if (!form) { stopUnlockTimer(); return; }
+    var input = form.querySelector('#unlockPin');
+    var btn = form.querySelector('#unlockSubmit');
+    var errEl = form.querySelector('#unlockError');
+    var left = unlockWaitSec();
+    if (left > 0) {
+      if (input) input.disabled = true;
+      if (btn) { btn.disabled = true; btn.textContent = '잠시 후 (' + left + '초)'; }
+      if (errEl) { errEl.hidden = false; errEl.textContent = '비밀번호를 여러 번 틀렸어요. ' + left + '초 뒤에 다시 시도해 주세요.'; }
+    } else {
+      stopUnlockTimer();
+      if (input) { input.disabled = false; try { input.focus(); } catch (e) {} }
+      if (btn) { btn.disabled = false; btn.textContent = '열기'; }
+      if (errEl && !errEl.hidden && errEl.textContent.indexOf('초 뒤에') !== -1) { errEl.hidden = true; errEl.textContent = ''; }
+    }
+  }
+  function startUnlockBackoff() {
+    unlockBackoffTick();
+    if (unlockWaitSec() > 0 && !unlockTimer) unlockTimer = setInterval(unlockBackoffTick, 250);
+  }
   function openUnlockModal(kind, memberId) {
     var isLeader = kind === 'leader';
     var m = isLeader ? null : memberOfCell(memberId);
     var dn = m ? displayName(m) : '';
     var title = isLeader ? '셀리더 인증' : dn + ' 님 기도제목 잠금 해제';
     var desc = isLeader
-      ? '셀리더 마스터 비밀번호를 다시 한 번 입력하면 9명 기도제목이 모두 열려요.'
-      : '본인에게 발급된 4자리 비밀번호를 입력해 주세요.';
-    var maxlen = isLeader ? 6 : 4;
+      ? '셀리더 마스터 비밀번호(20자)를 다시 입력하면 9명 기도제목이 모두 열려요.'
+      : '본인 전용 비밀번호(16자)를 입력해 주세요.';
     var html = '<form id="unlockForm" data-kind="' + (isLeader ? 'leader' : 'member') + '" data-id="' + esc(isLeader ? '' : memberId) + '" novalidate autocomplete="off">' +
       '<p class="sheet-desc">' + esc(desc) + '</p>' +
-      '<label for="unlockPin" class="gate-label">' + (isLeader ? '셀리더 비밀번호' : '4자리 비밀번호') + '</label>' +
-      '<input id="unlockPin" name="pin" class="input pin-input" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="' + maxlen + '" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-describedby="unlockError" aria-invalid="false" placeholder="' + (isLeader ? '••••••' : '••••') + '">' +
+      '<label for="unlockPin" class="gate-label">' + (isLeader ? '셀리더 비밀번호 (20자)' : '본인 전용 비밀번호 (16자)') + '</label>' +
+      '<div class="pw-wrap">' +
+        '<input id="unlockPin" name="pin" class="input pw-input" type="password" maxlength="64" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-describedby="unlockError" aria-invalid="false" placeholder="' + (isLeader ? '20자 비밀번호' : '16자 비밀번호') + '">' +
+        '<button type="button" id="unlockEye" class="btn btn-ghost icon-btn pw-eye" aria-label="비밀번호 보기">' + ic('eye') + '</button>' +
+      '</div>' +
       '<p class="error-text" id="unlockError" role="alert" hidden></p>' +
       '<div class="sheet-actions">' +
         '<button type="button" class="btn btn-secondary" data-act="sheet-close">취소</button>' +
@@ -2063,10 +2127,21 @@
       '</div>' +
     '</form>';
     openSheet({ title: title, html: html });
-    setTimeout(function () {
-      var el = document.getElementById('unlockPin');
-      if (el) { try { el.focus(); } catch (e) {} }
-    }, 60);
+    var field = document.getElementById('unlockPin');
+    var eye = document.getElementById('unlockEye');
+    var visible = false;
+    if (eye && field) {
+      eye.addEventListener('click', function () {
+        visible = !visible;
+        field.type = visible ? 'text' : 'password';
+        eye.setAttribute('aria-label', visible ? '비밀번호 숨기기' : '비밀번호 보기');
+        eye.innerHTML = ic(visible ? 'eye-off' : 'eye');
+        try { field.focus(); } catch (e) {}
+      });
+    }
+    stopUnlockTimer();
+    startUnlockBackoff();
+    if (unlockWaitSec() === 0) setTimeout(function () { var el = document.getElementById('unlockPin'); if (el && !el.disabled) { try { el.focus(); } catch (e) {} } }, 60);
   }
 
   async function handleUnlockSubmit(form) {
@@ -2075,8 +2150,9 @@
     var input = form.querySelector('#unlockPin');
     var errEl = form.querySelector('#unlockError');
     var btn = form.querySelector('#unlockSubmit');
-    var need = kind === 'leader' ? 6 : 4;
-    var pin = String(input.value || '').replace(/[^0-9]/g, '');
+    var need = kind === 'leader' ? 20 : 16;
+    if (unlockWaitSec() > 0) { startUnlockBackoff(); return; }
+    var pin = String(input.value || '');
     function fail(msg) {
       if (errEl) { errEl.hidden = false; errEl.textContent = msg; }
       if (input) {
@@ -2089,18 +2165,29 @@
       }
       if (btn) { btn.disabled = false; btn.textContent = '열기'; }
     }
-    if (pin.length !== need) { fail(need + '자리 숫자를 입력해 주세요.'); return; }
+    function wrong() {
+      var b = unlockBackoffSnapshot();
+      b.n = (b.n || 0) + 1;
+      var ms = backoffMs(b.n);
+      if (ms > 0) b.until = Date.now() + ms;
+      lsSet(K.unlockBackoff, b);
+      fail('비밀번호가 맞지 않아요. 다시 입력해 주세요.');
+      if (ms > 0) startUnlockBackoff();
+    }
+    if (pin.length !== need) { fail('비밀번호는 ' + need + '자예요. 다시 확인해 주세요.'); return; }
     if (btn) { btn.disabled = true; btn.textContent = '확인 중…'; }
     if (kind === 'leader') {
       var okL = await unlockAllWithLeader(pin);
-      if (!okL) { fail('비밀번호가 맞지 않아요. 다시 입력해 주세요.'); return; }
+      if (!okL) { wrong(); return; }
+      lsDel(K.unlockBackoff);
       closeSheet();
       render();
       toast(S.members.length + '명 기도제목 잠금을 모두 해제했어요.');
       return;
     }
     var ok = await unlockMemberWithPin(memberId, pin);
-    if (!ok) { fail('비밀번호가 맞지 않아요. 다시 입력해 주세요.'); return; }
+    if (!ok) { wrong(); return; }
+    lsDel(K.unlockBackoff);
     closeSheet();
     render();
     var m = memberOfCell(memberId);
@@ -2212,10 +2299,9 @@
     var t = e.target;
     if (!t || !t.getAttribute) return;
     if (t.id === 'unlockPin') {
-      var digits = String(t.value || '').replace(/[^0-9]/g, '');
-      if (digits !== t.value) t.value = digits;
+      // v15: 영문·숫자·특수문자 비밀번호를 그대로 받는다(숫자만 남기던 처리 제거).
       var uerr = document.getElementById('unlockError');
-      if (uerr && !uerr.hidden && digits.length >= Number(t.getAttribute('maxlength') || 4)) uerr.hidden = true;
+      if (uerr && !uerr.hidden && unlockWaitSec() === 0) { uerr.hidden = true; uerr.textContent = ''; }
       return;
     }
     var mid = t.getAttribute('data-reason');
