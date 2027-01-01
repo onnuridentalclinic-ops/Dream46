@@ -9,6 +9,10 @@
  *  - 5회 연속 오답 → 5분 잠금(localStorage 유지), 세션 30일 만료, 로그아웃 시 메모리 초기화.
  *  - 새로 쓰는 출석·기도제목은 기기 localStorage에 저장. 기도제목 본문은 세션에서 받은
  *    셀별 dataKey로 AES-256-GCM 암호화해서 저장한다.
+ *  - 카드형 셀에 prayer_lock(개별 4자리 PIN 래핑)이 있으면: 셀원마다 랜덤 memberKey를
+ *    본인 PIN(PBKDF2-SHA256)과 셀리더 마스터(dataKey)로 이중 래핑해 번들 암호문 안에 두고,
+ *    기도제목 본문은 memberKey로만 AES-256-GCM 암호화해 저장한다. 기본은 전원 잠김,
+ *    본인 PIN으로 그 카드만, 셀리더 비밀번호 재입력으로 9명 전체를 연다.
  */
 (function () {
   'use strict';
@@ -183,7 +187,11 @@
     memberFilter: null,
     showAnswered: false,
     editingMember: null,
-    openDate: null
+    openDate: null,
+    prayerLock: null,
+    memberKeys: {},
+    unlockSrc: {},
+    leaderUnlocked: false
   };
   var gate = null;
   var gateTimer = null;
@@ -272,7 +280,7 @@
     return { present: present, online: online, absent: absent, undecided: total - present - online - absent, total: total, rate: percent(present, total) };
   }
   function tallyPrayers(prayers) {
-    var written = prayers.filter(function (p) { return p.content && p.content.trim(); });
+    var written = prayers.filter(function (p) { return prayerHasText(p); });
     var answered = written.filter(function (p) { return p.status === 'answered'; }).length;
     return { ongoing: written.length - answered, answered: answered };
   }
@@ -361,11 +369,99 @@
   }
   async function decPrayer(cellId, stored) {
     if (typeof stored !== 'string') return '';
+    if (stored.indexOf('m1:') === 0) return ''; // 셀원별 키(m1)로 암호화된 레코드는 dataKey로 풀 수 없다
     if (stored.indexOf('v1:') !== 0) return stored;
     var parts = stored.split(':');
     var key = await dataKeyFor(cellId);
     var pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64ToBuf(parts[1]) }, key, b64ToBuf(parts[2]));
     return TD.decode(pt);
+  }
+  // v12: 셀원별 memberKey로 기도제목을 암호화/복호화한다(m1: iv: ct).
+  async function encWithMemberKey(key, text) {
+    var iv = crypto.getRandomValues(new Uint8Array(12));
+    var ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv }, key, TE.encode(text));
+    return 'm1:' + bufToB64(iv) + ':' + bufToB64(ct);
+  }
+  async function decWithMemberKey(key, stored) {
+    if (typeof stored !== 'string' || stored.indexOf('m1:') !== 0) return '';
+    var parts = stored.split(':');
+    var pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64ToBuf(parts[1]) }, key, b64ToBuf(parts[2]));
+    return TD.decode(pt);
+  }
+  // 셀원별 개별 잠금이 켜진 셀인지(카드형 셀 번들에 prayer_lock 이 있는 경우).
+  function prayerLockEnabled() {
+    return !!(S.prayerLock && S.prayerLock.v === 1 && !S.isAdmin && S.cell && S.cell.id === S.cellId);
+  }
+  function memberOfCell(memberId) {
+    for (var i = 0; i < S.members.length; i++) if (S.members[i].id === memberId) return S.members[i];
+    return null;
+  }
+  function memberWrapOf(memberId) {
+    var m = memberOfCell(memberId);
+    return m && m.prayer_key_wrap ? m.prayer_key_wrap : null;
+  }
+  function isPrayerReadable(p) {
+    if (!prayerLockEnabled()) return true;
+    if (p.cell_id !== S.cellId) return true;
+    return !!S.memberKeys[p.member_id];
+  }
+  // 잠긴 레코드는 암호문 존재 여부로만 내용 유무를 센다(평문은 메모리에도 두지 않음).
+  function prayerHasText(p) {
+    if (!isPrayerReadable(p)) return !!p.enc;
+    return !!(p.content && String(p.content).trim());
+  }
+  // 본인 4자리 PIN → PBKDF2 → wrap_pin 해제 → memberKey
+  async function unlockMemberWithPin(memberId, pin) {
+    var wrap = memberWrapOf(memberId);
+    if (!wrap || !wrap.pin) return false;
+    var bits;
+    try { bits = await deriveBits(pin, wrap.pin.s); } catch (e) { return false; }
+    var raw;
+    try {
+      var k = await crypto.subtle.importKey('raw', bits, { name: 'AES-GCM' }, false, ['decrypt']);
+      raw = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64ToBuf(wrap.pin.i) }, k, b64ToBuf(wrap.pin.c));
+    } catch (e) { return false; }
+    try {
+      S.memberKeys[memberId] = await crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+      S.unlockSrc[memberId] = 'pin';
+    } catch (e) { return false; }
+    await decryptRecordsForMember(memberId);
+    return true;
+  }
+  // 셀리더 비밀번호 재확인(번들 안 leader_check 토큰을 PBKDF2(비밀번호, salt)로 복호화)
+  async function verifyLeaderPassword(pw) {
+    var lc = S.prayerLock && S.prayerLock.leader_check;
+    if (!lc) return false;
+    try {
+      var bits = await deriveBits(pw, lc.s);
+      var k = await crypto.subtle.importKey('raw', bits, { name: 'AES-GCM' }, false, ['decrypt']);
+      var pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64ToBuf(lc.i) }, k, b64ToBuf(lc.c));
+      return TD.decode(pt) === 'cell2-leader-ok-v12';
+    } catch (e) { return false; }
+  }
+  // 셀리더 마스터 확인 후 dataKey로 9명의 wrap_leader를 풀어 전체 memberKey를 메모리에 올린다.
+  async function unlockAllWithLeader(pw) {
+    if (!(await verifyLeaderPassword(pw))) return false;
+    var dk;
+    try { dk = await dataKeyFor(S.cellId); } catch (e) { return false; }
+    var opened = 0;
+    for (var i = 0; i < S.members.length; i++) {
+      var m = S.members[i];
+      var wrap = m.prayer_key_wrap;
+      if (!wrap || !wrap.leader) continue;
+      try {
+        var raw = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64ToBuf(wrap.leader.i) }, dk, b64ToBuf(wrap.leader.c));
+        S.memberKeys[m.id] = await crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+        S.unlockSrc[m.id] = 'leader';
+        opened += 1;
+      } catch (e) {}
+    }
+    if (!opened) return false;
+    for (var j = 0; j < S.members.length; j++) {
+      if (S.memberKeys[S.members[j].id]) await decryptRecordsForMember(S.members[j].id);
+    }
+    S.leaderUnlocked = true;
+    return true;
   }
 
   /* ---------------- data access ---------------- */
@@ -404,12 +500,26 @@
     if (S.prayersCache[cid]) return S.prayersCache[cid];
     var raw = lsGet(K.prayers + cid, []);
     if (!Array.isArray(raw)) raw = [];
+    var perMember = prayerLockEnabled() && cid === S.cellId;
     var list = [];
     for (var i = 0; i < raw.length; i++) {
       var r = raw[i];
       if (!r || typeof r !== 'object' || !r.id) continue;
       var content = '';
-      try { content = await decPrayer(cid, r.c); } catch (e) { content = ''; }
+      try {
+        if (perMember) {
+          // 잠긴 셀: 지금 해제된 멤버의 레코드만 복호화한다. 나머지는 content '' 로 잠긴 채 둔다.
+          var key = S.memberKeys[r.m];
+          var encStr = (typeof r.c === 'string') ? r.c : '';
+          if (key && encStr) {
+            if (encStr.indexOf('m1:') === 0) content = await decWithMemberKey(key, encStr);
+            else if (encStr.indexOf('v1:') === 0) content = await decPrayer(cid, encStr);
+            else content = encStr;
+          }
+        } else {
+          content = await decPrayer(cid, r.c);
+        }
+      } catch (e) { content = ''; }
       list.push({
         id: String(r.id), cell_id: cid, member_id: r.m,
         status: r.s === 'answered' ? 'answered' : 'ongoing',
@@ -419,7 +529,45 @@
     }
     list.sort(function (a, b) { return a.created_at < b.created_at ? 1 : (a.created_at > b.created_at ? -1 : 0); });
     S.prayersCache[cid] = list;
+    if (perMember) {
+      var unlockedIds = Object.keys(S.memberKeys);
+      for (var k = 0; k < unlockedIds.length; k++) await decryptRecordsForMember(unlockedIds[k]);
+    }
     return list;
+  }
+  // 해제된 멤버의 기도제목을 memberKey로 복호화하고, 구 공통키(v1)/평문 레코드는 멤버 키(m1)로 마이그레이션한다.
+  async function decryptRecordsForMember(memberId) {
+    var key = S.memberKeys[memberId];
+    if (!key) return;
+    var cid = S.cellId;
+    var list = S.prayersCache[cid] || [];
+    var changed = false;
+    for (var i = 0; i < list.length; i++) {
+      var p = list[i];
+      if (p.member_id !== memberId) continue;
+      var encStr = (typeof p.enc === 'string') ? p.enc : '';
+      if (!encStr) { p.content = ''; continue; }
+      if (encStr.indexOf('m1:') === 0) {
+        try { p.content = await decWithMemberKey(key, encStr); } catch (e) { p.content = ''; }
+        continue;
+      }
+      var legacy = '';
+      try { legacy = encStr.indexOf('v1:') === 0 ? await decPrayer(cid, encStr) : encStr; } catch (e) { legacy = ''; }
+      p.content = legacy;
+      try { p.enc = legacy ? await encWithMemberKey(key, legacy) : ''; changed = true; } catch (e) {}
+    }
+    if (changed) saveCellPrayers(cid);
+  }
+  function encPrayerFor(memberId, text) {
+    if (!prayerLockEnabled()) return encPrayer(S.cellId, text);
+    var key = S.memberKeys[memberId];
+    if (!key) return Promise.reject(new Error('locked'));
+    if (!String(text == null ? '' : text).trim()) return Promise.resolve('');
+    return encWithMemberKey(key, text);
+  }
+  function purgeMemberContent(memberId) {
+    var list = S.prayersCache[S.cellId] || [];
+    for (var i = 0; i < list.length; i++) if (list[i].member_id === memberId) list[i].content = '';
   }
   function saveCellPrayers(cid) {
     var list = S.prayersCache[cid] || [];
@@ -448,6 +596,10 @@
   function applyPlain(plain, session) {
     S.session = session;
     S.isAdmin = plain.t === 'admin';
+    S.prayerLock = (!S.isAdmin && plain.prayer_lock && plain.prayer_lock.v === 1) ? plain.prayer_lock : null;
+    S.memberKeys = {};
+    S.unlockSrc = {};
+    S.leaderUnlocked = false;
     if (S.isAdmin) {
       S.cells = plain.cells;
       S.allMembers = plain.members;
@@ -483,6 +635,9 @@
   async function openCell(cid) {
     var prevCell = S.cell;
     var prevDate = S.date;
+    S.memberKeys = {};
+    S.unlockSrc = {};
+    S.leaderUnlocked = false;
     S.cellId = cid;
     S.cell = cellOf(cid);
     S.tab = resolveTab(S.tab);
@@ -539,6 +694,7 @@
     lsDel(K.session);
     S.session = null; S.isAdmin = false; S.cells = []; S.allMembers = []; S.cell = null; S.cellId = null;
     S.members = []; S.att = {}; S.roster = {}; S.prayers = []; S.prayersCache = {}; S.dataKeys = {};
+    S.prayerLock = null; S.memberKeys = {}; S.unlockSrc = {}; S.leaderUnlocked = false;
     S.memberFilter = null; S.scope = 'cell'; S.showAnswered = false; S.editingMember = null; S.openDate = null; S.tab = 'attendance';
     closeSheet();
     render();
@@ -888,7 +1044,9 @@
     if (prayerWeeksEnabled()) S.prayerDate = S.date;
     var weekPrayers = (S.prayers || []).filter(function (p) { return prayerWeekOf(p) === S.date; });
     var pr = tallyPrayers(weekPrayers);
-    var answered = prayerRows([S.cellId], null, 'answered');
+    var answeredOpen = prayerRows([S.cellId], null, 'answered');
+    var answeredLocked = lockedPrayerCount([S.cellId], null, 'answered');
+    var answeredTotal = answeredOpen.length + answeredLocked;
     var counts = [['출석', t.present], ['온라인', t.online], ['결석', t.absent], ['미정', t.undecided]];
 
     var html = '<div class="stack">';
@@ -904,6 +1062,13 @@
       }).join('') + '</dl>' +
       '<p class="summary-foot">기도제목 진행 <b>' + pr.ongoing + '</b> · 응답 <b>' + pr.answered + '</b></p>' +
       '</section>';
+
+    // v12: 셀리더 전체 열기/모두 잠그기 버튼(개별 잠금 셀 전용)
+    if (prayerLockEnabled()) {
+      html += S.leaderUnlocked
+        ? '<button type="button" class="btn btn-outline btn-block leader-btn is-on" data-act="leader-lock">🔒 모두 잠그기</button>'
+        : '<button type="button" class="btn btn-primary btn-block leader-btn" data-act="leader-unlock">🔓 셀리더 전체 열기</button>';
+    }
 
     html += '<div class="grid2">' +
       '<button type="button" class="btn btn-outline" data-act="mark-all"' + (roster.length === 0 ? ' disabled' : '') + '>' + ic('check-check') + '전체 출석</button>' +
@@ -923,11 +1088,13 @@
     // 카드형 통합 화면: 카드의 기도제목 입력칸과 겹치는 '진행 중' 영역·필터 칩·추가 버튼은 두지 않고,
     // 겹치지 않는 '응답된 기도' 아코디언만 카드 아래에 둔다.
     html += '<section aria-label="응답된 기도">' +
-      '<button type="button" class="answered-toggle" aria-expanded="' + (S.showAnswered ? 'true' : 'false') + '" data-act="toggle-answered">응답된 기도 (' + answered.length + ')' + ic('chevron-down') + '</button>' +
+      '<button type="button" class="answered-toggle" aria-expanded="' + (S.showAnswered ? 'true' : 'false') + '" data-act="toggle-answered">응답된 기도 (' + answeredTotal + ')' + ic('chevron-down') + '</button>' +
       (S.showAnswered
-        ? '<div class="mt-2">' + (answered.length === 0
+        ? '<div class="mt-2">' + (answeredTotal === 0
             ? '<p class="empty-plain">아직 응답된 기도가 없어요.</p>'
-            : '<ul class="prayer-list">' + answered.map(prayerItemHTML).join('') + '</ul>') + '</div>'
+            : '<ul class="prayer-list">' + answeredOpen.map(prayerItemHTML).join('') +
+              (answeredLocked > 0 ? '<li class="prayer-locked-row">🔒 잠긴 기도제목 (' + answeredLocked + '건)</li>' : '') +
+              '</ul>') + '</div>'
         : '') +
       '</section>';
 
@@ -966,13 +1133,24 @@
     html += '<div role="group" aria-label="' + esc(dn) + ' 출석" class="mc-btns">' + STATUSES.map(function (x) {
       return '<button type="button" class="mc-btn' + (st === x.v ? ' is-' + x.v : '') + '" aria-label="' + esc(dn) + ' ' + x.label + '" aria-pressed="' + (st === x.v) + '" data-act="status" data-id="' + esc(m.id) + '" data-status="' + x.v + '">' + x.label + '</button>';
     }).join('') + '</div>';
-    html += '<label class="mc-label"><span class="mc-cap">기도제목</span>' +
-      '<textarea class="mc-input" rows="2" maxlength="500" placeholder="기도제목을 입력해 주세요" data-card-prayer="' + esc(m.id) + '">' + esc(rec ? rec.content || '' : '') + '</textarea></label>';
-    var hasPrayer = !!(rec && rec.content && rec.content.trim());
-    html += '<div class="mc-foot">' +
-      '<label class="mc-check"><input type="checkbox" data-urgent="' + esc(m.id) + '"' + (rec && rec.urgent ? ' checked' : '') + '><span>긴급 기도</span></label>' +
-      '<button type="button" class="mc-answer" data-act="card-answer" data-id="' + esc(m.id) + '"' + (hasPrayer ? '' : ' hidden') + '>' + ic('check') + '응답 완료</button>' +
-    '</div>';
+    var locked = prayerLockEnabled() && !S.memberKeys[m.id];
+    if (locked) {
+      html += '<div class="mc-lock" aria-label="' + esc(dn) + ' 기도제목 잠김">' +
+        '<p class="mc-lock-title">🔒 기도제목이 잠겨 있어요</p>' +
+        '<button type="button" class="btn btn-outline mc-unlock-btn" data-act="unlock-member" data-id="' + esc(m.id) + '">' + ic('lock') + '비밀번호 입력</button>' +
+      '</div>';
+    } else {
+      html += '<label class="mc-label"><span class="mc-cap">기도제목</span>' +
+        '<textarea class="mc-input" rows="2" maxlength="500" placeholder="기도제목을 입력해 주세요" data-card-prayer="' + esc(m.id) + '">' + esc(rec ? rec.content || '' : '') + '</textarea></label>';
+      var hasPrayer = !!(rec && rec.content && rec.content.trim());
+      html += '<div class="mc-foot">' +
+        '<label class="mc-check"><input type="checkbox" data-urgent="' + esc(m.id) + '"' + (rec && rec.urgent ? ' checked' : '') + '><span>긴급 기도</span></label>' +
+        '<button type="button" class="mc-answer" data-act="card-answer" data-id="' + esc(m.id) + '"' + (hasPrayer ? '' : ' hidden') + '>' + ic('check') + '응답 완료</button>' +
+        (prayerLockEnabled() && S.unlockSrc[m.id] === 'pin'
+          ? '<button type="button" class="mc-lockbtn" data-act="lock-member" data-id="' + esc(m.id) + '" aria-label="' + esc(dn) + ' 기도제목 다시 잠그기">' + ic('lock') + '잠그기</button>'
+          : '') +
+      '</div>';
+    }
     html += '</li>';
     return html;
   }
@@ -1005,7 +1183,7 @@
     }
     rec.content = text;
     S.prayers = list;
-    return encPrayer(S.cellId, text).then(function (enc) {
+    return encPrayerFor(memberId, text).then(function (enc) {
       rec.enc = enc;
       saveCellPrayers(S.cellId);
     }, function () {
@@ -1041,7 +1219,7 @@
         week: week, created_at: new Date().toISOString(), enc: '', content: '', urgent: true
       };
       list.unshift(rec);
-      encPrayer(S.cellId, '').then(function (enc) {
+      encPrayerFor(memberId, '').then(function (enc) {
         rec.enc = enc;
         saveCellPrayers(S.cellId);
       }, function () {
@@ -1096,8 +1274,9 @@
     var prev = addWeeks(S.date, -1);
     var list = S.prayersCache[S.cellId] || [];
     var prevOngoing = list.filter(function (p) {
-      return prayerWeekOf(p) === prev && p.status === 'ongoing' && p.content && p.content.trim();
+      return prayerWeekOf(p) === prev && p.status === 'ongoing' && p.content && p.content.trim() && isPrayerReadable(p);
     });
+    var lockedPrev = lockedPrayerCount([S.cellId], null, 'ongoing', prev);
     var added = 0;
     for (var i = 0; i < prevOngoing.length; i++) {
       var p = prevOngoing[i];
@@ -1106,7 +1285,7 @@
       });
       if (has) continue;
       var enc = '';
-      try { enc = await encPrayer(S.cellId, p.content); } catch (e) {}
+      try { enc = await encPrayerFor(p.member_id, p.content); } catch (e) {}
       list.unshift({
         id: newPrayerId(), cell_id: S.cellId, member_id: p.member_id, status: 'ongoing',
         week: S.date, created_at: new Date().toISOString(), enc: enc, content: p.content, urgent: false
@@ -1114,6 +1293,10 @@
       added += 1;
     }
     if (!added) {
+      if (lockedPrev > 0 && !prevOngoing.length) {
+        toast('잠긴 기도제목 ' + lockedPrev + '건은 셀리더 전체 열기를 먼저 해 주세요.');
+        return;
+      }
       toast(prevOngoing.length ? '이번 주일에 이미 다 불러왔어요.' : formatSunday(prev) + '에 저장된 기도제목이 없어요.');
       return;
     }
@@ -1121,7 +1304,7 @@
     S.prayers = list;
     saveCellPrayers(S.cellId);
     render();
-    toast('지난 주일 기도제목 ' + added + '건을 불러왔어요.');
+    toast('지난 주일 기도제목 ' + added + '건을 불러왔어요.' + (lockedPrev > 0 ? ' (잠긴 기도제목 ' + lockedPrev + '건은 제외)' : ''));
   }
 
   /* ---------------- 기도 탭 ---------------- */
@@ -1133,6 +1316,7 @@
       var arr = S.prayersCache[id] || [];
       arr.forEach(function (p) {
         if (p.status !== status) return;
+        if (!isPrayerReadable(p)) return;
         if (!p.content || !p.content.trim()) return;
         if (memberId && p.member_id !== memberId) return;
         if (weekFilter && prayerWeekOf(p) !== weekFilter) return;
@@ -1141,6 +1325,26 @@
     });
     list.sort(function (a, b) { return a.created_at < b.created_at ? 1 : (a.created_at > b.created_at ? -1 : 0); });
     return list;
+  }
+  // 잠겨 있어 내용을 읽을 수 없는 기도제목 개수(제목/본문 노출 없이 개수만 셈).
+  function lockedPrayerCount(cellIds, memberId, status, week) {
+    if (!prayerLockEnabled()) return 0;
+    var cids = cellIds == null ? [S.cellId] : cellIds;
+    var weekFilter = prayerWeeksEnabled() ? (week || S.prayerDate) : null;
+    var count = 0;
+    cids.forEach(function (id) {
+      if (id !== S.cellId) return;
+      var arr = S.prayersCache[id] || [];
+      arr.forEach(function (p) {
+        if (p.status !== status) return;
+        if (S.memberKeys[p.member_id]) return;
+        if (!p.enc) return;
+        if (memberId && p.member_id !== memberId) return;
+        if (weekFilter && prayerWeekOf(p) !== weekFilter) return;
+        count += 1;
+      });
+    });
+    return count;
   }
 
   function prayerItemHTML(p) {
@@ -1501,7 +1705,7 @@
       var id = form.getAttribute('data-id');
       var p = findPrayerById(id);
       if (!p) { closeSheet(); return; }
-      p.enc = await encPrayer(p.cell_id, content);
+      p.enc = prayerLockEnabled() ? await encPrayerFor(p.member_id, content) : await encPrayer(p.cell_id, content);
       p.content = content;
       saveCellPrayers(p.cell_id);
       closeSheet();
@@ -1577,8 +1781,11 @@
   async function copyPrayerTopics() {
     var cellIds = S.isAdmin ? cellsInScope(S.scope, S.cell, S.cells) : [S.cellId];
     var rows = prayerRows(cellIds, S.memberFilter, 'ongoing');
+    var lockedCount = lockedPrayerCount(cellIds, S.memberFilter, 'ongoing');
     var ok = await copyText(prayerTopicsReport(rows));
-    if (ok) toast('기도제목이 복사되었어요.');
+    if (lockedCount > 0) {
+      toast('잠긴 기도제목 ' + lockedCount + '건은 제외하고 복사했어요. 전체 복사는 셀리더 전체 열기를 먼저 해 주세요.');
+    } else if (ok) toast('기도제목이 복사되었어요.');
     else toast('복사하지 못했어요. 다시 눌러 주세요.');
   }
 
@@ -1824,6 +2031,92 @@
     if (rerender) render();
   }
 
+  /* ---------------- v12: 기도제목 개별 잠금 모달/해제/잠금 ---------------- */
+  function openUnlockModal(kind, memberId) {
+    var isLeader = kind === 'leader';
+    var m = isLeader ? null : memberOfCell(memberId);
+    var dn = m ? displayName(m) : '';
+    var title = isLeader ? '셀리더 인증' : dn + ' 님 기도제목 잠금 해제';
+    var desc = isLeader
+      ? '셀리더 마스터 비밀번호를 다시 한 번 입력하면 9명 기도제목이 모두 열려요.'
+      : '본인에게 발급된 4자리 비밀번호를 입력해 주세요.';
+    var maxlen = isLeader ? 6 : 4;
+    var html = '<form id="unlockForm" data-kind="' + (isLeader ? 'leader' : 'member') + '" data-id="' + esc(isLeader ? '' : memberId) + '" novalidate autocomplete="off">' +
+      '<p class="sheet-desc">' + esc(desc) + '</p>' +
+      '<label for="unlockPin" class="gate-label">' + (isLeader ? '셀리더 비밀번호' : '4자리 비밀번호') + '</label>' +
+      '<input id="unlockPin" name="pin" class="input pin-input" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="' + maxlen + '" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-describedby="unlockError" aria-invalid="false" placeholder="' + (isLeader ? '••••••' : '••••') + '">' +
+      '<p class="error-text" id="unlockError" role="alert" hidden></p>' +
+      '<div class="sheet-actions">' +
+        '<button type="button" class="btn btn-secondary" data-act="sheet-close">취소</button>' +
+        '<button type="submit" id="unlockSubmit" class="btn btn-primary">열기</button>' +
+      '</div>' +
+    '</form>';
+    openSheet({ title: title, html: html });
+    setTimeout(function () {
+      var el = document.getElementById('unlockPin');
+      if (el) { try { el.focus(); } catch (e) {} }
+    }, 60);
+  }
+
+  async function handleUnlockSubmit(form) {
+    var kind = form.getAttribute('data-kind');
+    var memberId = form.getAttribute('data-id');
+    var input = form.querySelector('#unlockPin');
+    var errEl = form.querySelector('#unlockError');
+    var btn = form.querySelector('#unlockSubmit');
+    var need = kind === 'leader' ? 6 : 4;
+    var pin = String(input.value || '').replace(/[^0-9]/g, '');
+    function fail(msg) {
+      if (errEl) { errEl.hidden = false; errEl.textContent = msg; }
+      if (input) {
+        input.setAttribute('aria-invalid', 'true');
+        input.classList.remove('is-shake');
+        void input.offsetWidth;
+        input.classList.add('is-shake');
+        input.value = '';
+        try { input.focus(); } catch (e) {}
+      }
+      if (btn) { btn.disabled = false; btn.textContent = '열기'; }
+    }
+    if (pin.length !== need) { fail(need + '자리 숫자를 입력해 주세요.'); return; }
+    if (btn) { btn.disabled = true; btn.textContent = '확인 중…'; }
+    if (kind === 'leader') {
+      var okL = await unlockAllWithLeader(pin);
+      if (!okL) { fail('비밀번호가 맞지 않아요. 다시 입력해 주세요.'); return; }
+      closeSheet();
+      render();
+      toast(S.members.length + '명 기도제목 잠금을 모두 해제했어요.');
+      return;
+    }
+    var ok = await unlockMemberWithPin(memberId, pin);
+    if (!ok) { fail('비밀번호가 맞지 않아요. 다시 입력해 주세요.'); return; }
+    closeSheet();
+    render();
+    var m = memberOfCell(memberId);
+    toast((m ? displayName(m) + ' 님' : '본인') + ' 기도제목 잠금을 해제했어요.');
+  }
+
+  async function lockMember(memberId) {
+    await flushCardPrayer(memberId);
+    delete S.memberKeys[memberId];
+    delete S.unlockSrc[memberId];
+    if (S.leaderUnlocked && !S.members.some(function (m) { return !!S.memberKeys[m.id]; })) S.leaderUnlocked = false;
+    purgeMemberContent(memberId);
+    render();
+    toast('기도제목을 다시 잠갔어요.');
+  }
+
+  async function lockAllPrayers() {
+    await flushAllCardPrayers();
+    S.memberKeys = {};
+    S.unlockSrc = {};
+    S.leaderUnlocked = false;
+    var list = S.prayersCache[S.cellId] || [];
+    for (var i = 0; i < list.length; i++) list[i].content = '';
+    render();
+    toast('기도제목을 모두 잠갔어요.');
+  }
+
   /* ======================================================================
    *  EVENT DELEGATION
    * ====================================================================== */
@@ -1868,6 +2161,10 @@
       case 'edit-prayer': { var p = findPrayerById(el.getAttribute('data-id')); if (p) openPrayerForm('edit', p); break; }
       case 'toggle-prayer': togglePrayer(el.getAttribute('data-id')); break;
       case 'card-answer': answerCardPrayer(el.getAttribute('data-id')); break;
+      case 'unlock-member': openUnlockModal('member', el.getAttribute('data-id')); break;
+      case 'lock-member': lockMember(el.getAttribute('data-id')); break;
+      case 'leader-unlock': openUnlockModal('leader', ''); break;
+      case 'leader-lock': lockAllPrayers(); break;
       case 'delete-prayer': askDeletePrayer(el.getAttribute('data-id')); break;
       case 'copy-list': copyPrayerList(); break;
       case 'cell-picker': openCellPicker(); break;
@@ -1894,6 +2191,7 @@
     var f = e.target;
     if (!f || !f.id && !f.getAttribute) return;
     if (f.id === 'gateForm') { onGateSubmit(e); return; }
+    if (f.id === 'unlockForm') { e.preventDefault(); handleUnlockSubmit(f); return; }
     if (f.id === 'prayerForm') { e.preventDefault(); handlePrayerForm(f); return; }
     if (f.getAttribute && f.getAttribute('data-member-form')) { e.preventDefault(); handleMemberForm(f); return; }
     if (f.id === 'restoreForm') { e.preventDefault(); handleRestore(f); return; }
@@ -1902,6 +2200,13 @@
   function onInput(e) {
     var t = e.target;
     if (!t || !t.getAttribute) return;
+    if (t.id === 'unlockPin') {
+      var digits = String(t.value || '').replace(/[^0-9]/g, '');
+      if (digits !== t.value) t.value = digits;
+      var uerr = document.getElementById('unlockError');
+      if (uerr && !uerr.hidden && digits.length >= Number(t.getAttribute('maxlength') || 4)) uerr.hidden = true;
+      return;
+    }
     var mid = t.getAttribute('data-reason');
     if (mid) {
       var map = S.att[S.date] || (S.att[S.date] = {});
@@ -1978,7 +2283,10 @@
       scope: S.scope,
       memberFilter: S.memberFilter,
       prayerCount: (S.prayers || []).length,
-      attDates: Object.keys(S.att)
+      attDates: Object.keys(S.att),
+      prayerLock: prayerLockEnabled(),
+      unlockedMembers: S.members.filter(function (m) { return !!S.memberKeys[m.id]; }).map(function (m) { return m.id; }),
+      leaderUnlocked: !!S.leaderUnlocked
     };
   };
 
