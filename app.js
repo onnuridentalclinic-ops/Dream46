@@ -2115,7 +2115,7 @@
       : '본인 전용 비밀번호(16자)를 입력해 주세요.';
     var html = '<form id="unlockForm" data-kind="' + (isLeader ? 'leader' : 'member') + '" data-id="' + esc(isLeader ? '' : memberId) + '" novalidate autocomplete="off">' +
       '<p class="sheet-desc">' + esc(desc) + '</p>' +
-      '<label for="unlockPin" class="gate-label">' + (isLeader ? '셀리더 비밀번호 (20자)' : '본인 전용 비밀번호 (16자)') + '</label>' +
+      '<label for="unlockPin" class="gate-label">' + (isLeader ? '셀리더 비밀번호' : '본인 전용 비밀번호') + '</label>' +
       '<div class="pw-wrap">' +
         '<input id="unlockPin" name="pin" class="input pw-input" type="password" maxlength="64" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-describedby="unlockError" aria-invalid="false" placeholder="' + (isLeader ? '20자 비밀번호' : '16자 비밀번호') + '">' +
         '<button type="button" id="unlockEye" class="btn btn-ghost icon-btn pw-eye" aria-label="비밀번호 보기">' + ic('eye') + '</button>' +
