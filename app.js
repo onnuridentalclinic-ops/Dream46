@@ -10,9 +10,12 @@
  *  - 새로 쓰는 출석·기도제목은 기기 localStorage에 저장. 기도제목 본문은 세션에서 받은
  *    셀별 dataKey로 AES-256-GCM 암호화해서 저장한다.
  *  - 카드형 셀에 prayer_lock(개별 비밀번호 래핑)이 있으면: 셀원마다 랜덤 memberKey를
- *    본인 전용 16자 비밀번호(PBKDF2-SHA256, 600,000회)와 셀리더 20자 마스터 비밀번호(dataKey)로 이중 래핑해 번들 암호문 안에 두고,
- *    기도제목 본문은 memberKey로만 AES-256-GCM 암호화해 저장한다. 기본은 전원 잠김,
- *    본인 비밀번호로 그 카드만, 셀리더 마스터 재입력으로 9명 전체를 연다.
+ *    본인 전용 16자 비밀번호(PBKDF2-SHA256, 600,000회)와 셀리더 전용 마스터 비밀번호로부터 독립 파생한
+ *    leaderKey(전용 leaderSalt 16B + PBKDF2-SHA256 600,000회)로 이중 래핑해 번들 암호문 안에 두고,
+ *    기도제목 본문은 memberKey로만 AES-256-GCM 암호화해 저장한다(v16).
+ *    셀 공통 입장 비밀번호(번들 복호화 키)만 아는 셀원은 번들 평문을 열어도 leaderKey를 파생할 수 없어
+ *    memberKey·타인 기도제목을 복호화할 수 없다. 기본은 전원 잠김, 본인 비밀번호로 그 카드만,
+ *    셀리더 전용 마스터 비밀번호로 9명 전체를 연다.
  *  - 비밀번호 연속 오답은 UI 지수 백오프(3회 5초 → 4회 15초 → 5회 30초 → 6회+ 60초)로 입력을 잠시 막는다
  *    (로그인 게이트는 그에 더해 5회 오답부터 5분 잠금).
  */
@@ -438,29 +441,38 @@
     await decryptRecordsForMember(memberId);
     return true;
   }
-  // 셀리더 비밀번호 재확인(번들 안 leader_check 토큰을 PBKDF2(비밀번호, salt, prayer_lock.iter)로 복호화)
+  // v16: 셀리더 전용 마스터 비밀번호 → 독립 leaderKey 도출.
+  //  셀 번들 입장 비밀번호(①)나 번들 평문의 dataKey와는 완전히 다른 전용 leaderSalt + PBKDF2-SHA256 600,000회.
+  async function deriveLeaderBits(pw) {
+    var pl = S.prayerLock;
+    if (!pl || !pl.leader_salt) throw new Error('no leader salt');
+    return deriveBits(pw, pl.leader_salt, pl.leader_iter || pl.iter || ITER);
+  }
+  // 셀리더 전용 마스터 비밀번호 재확인 — leader_check 토큰은 오직 leaderKey로만 복호화·검증한다.
+  //  셀 공통 입장 비밀번호(①)를 넣으면 leader_check가 풀리지 않아 null을 돌려준다.
   async function verifyLeaderPassword(pw) {
     var lc = S.prayerLock && S.prayerLock.leader_check;
-    if (!lc) return false;
+    if (!lc) return null;
     try {
-      var bits = await deriveBits(pw, lc.s, (S.prayerLock && S.prayerLock.iter) || ITER);
+      var bits = await deriveLeaderBits(pw);
       var k = await crypto.subtle.importKey('raw', bits, { name: 'AES-GCM' }, false, ['decrypt']);
       var pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64ToBuf(lc.i) }, k, b64ToBuf(lc.c));
-      return TD.decode(pt) === 'cell2-leader-ok-v15';
-    } catch (e) { return false; }
+      return TD.decode(pt) === 'cell2-leader-ok-v16' ? bits : null;
+    } catch (e) { return null; }
   }
-  // 셀리더 마스터 확인 후 dataKey로 9명의 wrap_leader를 풀어 전체 memberKey를 메모리에 올린다.
+  // 셀리더 전용 마스터 비밀번호 확인 후 leaderKey로만 9명의 wrap_leader를 풀어 전체 memberKey를 메모리에 올린다.
   async function unlockAllWithLeader(pw) {
-    if (!(await verifyLeaderPassword(pw))) return false;
-    var dk;
-    try { dk = await dataKeyFor(S.cellId); } catch (e) { return false; }
+    var leaderBits = await verifyLeaderPassword(pw);
+    if (!leaderBits) return false;
+    var lk;
+    try { lk = await crypto.subtle.importKey('raw', leaderBits, { name: 'AES-GCM' }, false, ['decrypt']); } catch (e) { return false; }
     var opened = 0;
     for (var i = 0; i < S.members.length; i++) {
       var m = S.members[i];
       var wrap = m.prayer_key_wrap;
       if (!wrap || !wrap.leader) continue;
       try {
-        var raw = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64ToBuf(wrap.leader.i) }, dk, b64ToBuf(wrap.leader.c));
+        var raw = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64ToBuf(wrap.leader.i) }, lk, b64ToBuf(wrap.leader.c));
         S.memberKeys[m.id] = await crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
         S.unlockSrc[m.id] = 'leader';
         opened += 1;
@@ -846,9 +858,9 @@
     app.innerHTML = '<main class="gate">' +
       '<img src="icons/icon-192.png" alt="" width="64" height="64" class="gate-icon">' +
       '<h1 class="gate-title">셀 출석·기도제목</h1>' +
-      '<p class="gate-sub">우리 셀의 비밀번호를 입력해 주세요.</p>' +
+      '<p class="gate-sub">우리 셀의 공통 입장 비밀번호를 입력해 주세요.</p>' +
       '<form id="gateForm" class="gate-form" novalidate autocomplete="off">' +
-        '<label for="pw" class="gate-label">셀 비밀번호</label>' +
+        '<label for="pw" class="gate-label">셀 공통 입장 비밀번호</label>' +
         '<div class="pw-wrap">' +
           '<input id="pw" name="password" type="password" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="200" class="input pw-input" aria-describedby="pw-msg" aria-invalid="false">' +
           '<button type="button" id="pwEye" class="btn btn-ghost icon-btn pw-eye" aria-label="비밀번호 보기">' + ic('eye') + '</button>' +
@@ -1802,7 +1814,7 @@
   }
 
   async function copyPrayerTopics() {
-    // 셀원별 잠금 셀: 셀리더 전체 열기(554428 재인증) 상태가 아니면 클립보드 복사를 실행하지 않는다.
+    // 셀원별 잠금 셀: 셀리더 전체 열기(셀리더 전용 마스터 비밀번호 재인증) 상태가 아니면 클립보드 복사를 실행하지 않는다.
     if (prayerCopyLocked()) {
       toast('전체 기도제목 복사는 셀리더만 가능해요. 상단 ‘셀리더 전체 열기’ 후 이용해 주세요.');
       return;
@@ -2059,7 +2071,7 @@
     if (rerender) render();
   }
 
-  /* ---------------- v12+: 기도제목 개별 잠금 모달/해제/잠금 (v15: 16자/20자 비밀번호·지수 백오프) ---------------- */
+  /* ---------------- v12+: 기도제목 개별 잠금 모달/해제/잠금 (v16: 16자 개인/20자 셀리더 전용 분리·지수 백오프) ---------------- */
   // 오답 지수 백오프(ms): 3회 5초 → 4회 15초 → 5회 30초 → 6회 이상 60초. 연속 오답 수는 성공하면 초기화.
   function backoffMs(n) {
     if (n >= 6) return 60000;
@@ -2109,15 +2121,15 @@
     var isLeader = kind === 'leader';
     var m = isLeader ? null : memberOfCell(memberId);
     var dn = m ? displayName(m) : '';
-    var title = isLeader ? '셀리더 인증' : dn + ' 님 기도제목 잠금 해제';
+    var title = isLeader ? '셀리더 전용 인증' : dn + ' 님 기도제목 잠금 해제';
     var desc = isLeader
-      ? '셀리더 마스터 비밀번호(20자)를 다시 입력하면 9명 기도제목이 모두 열려요.'
+      ? '셀리더 전용 마스터 비밀번호(20자)를 입력해 주세요. 셀 공통 입장 비밀번호와는 다른 비밀번호예요.'
       : '본인 전용 비밀번호(16자)를 입력해 주세요.';
     var html = '<form id="unlockForm" data-kind="' + (isLeader ? 'leader' : 'member') + '" data-id="' + esc(isLeader ? '' : memberId) + '" novalidate autocomplete="off">' +
       '<p class="sheet-desc">' + esc(desc) + '</p>' +
-      '<label for="unlockPin" class="gate-label">' + (isLeader ? '셀리더 비밀번호' : '본인 전용 비밀번호') + '</label>' +
+      '<label for="unlockPin" class="gate-label">' + (isLeader ? '셀리더 전용 마스터 비밀번호' : '본인 전용 비밀번호') + '</label>' +
       '<div class="pw-wrap">' +
-        '<input id="unlockPin" name="pin" class="input pw-input" type="password" maxlength="64" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-describedby="unlockError" aria-invalid="false" placeholder="' + (isLeader ? '20자 비밀번호' : '16자 비밀번호') + '">' +
+        '<input id="unlockPin" name="pin" class="input pw-input" type="password" maxlength="64" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-describedby="unlockError" aria-invalid="false" placeholder="' + (isLeader ? '20자 마스터 비밀번호' : '16자 비밀번호') + '">' +
         '<button type="button" id="unlockEye" class="btn btn-ghost icon-btn pw-eye" aria-label="비밀번호 보기">' + ic('eye') + '</button>' +
       '</div>' +
       '<p class="error-text" id="unlockError" role="alert" hidden></p>' +
@@ -2299,7 +2311,7 @@
     var t = e.target;
     if (!t || !t.getAttribute) return;
     if (t.id === 'unlockPin') {
-      // v15: 영문·숫자·특수문자 비밀번호를 그대로 받는다(숫자만 남기던 처리 제거).
+      // v15+: 영문·숫자·특수문자 비밀번호를 그대로 받는다(숫자만 남기던 처리 제거).
       var uerr = document.getElementById('unlockError');
       if (uerr && !uerr.hidden && unlockWaitSec() === 0) { uerr.hidden = true; uerr.textContent = ''; }
       return;
