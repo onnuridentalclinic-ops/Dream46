@@ -326,7 +326,7 @@
   function prayerReport(cell, date, members, prayers) {
     var blocks = [];
     members.forEach(function (m) {
-      prayers.filter(function (p) { return p.member_id === m.id && p.content && p.content.trim(); })
+      prayers.filter(function (p) { return p.member_id === m.id && isPrayerReadable(p) && p.content && p.content.trim(); })
         .forEach(function (p) { blocks.push(prayerBlock(displayName(m), p)); });
     });
     var head = '[기도제목] ' + formatSunday(date) + '\n' + groupReportLabel(cell) + ' / ' + cell.leader_name + ' 셀';
@@ -334,6 +334,18 @@
   }
   function prayerListReport(title, prayers) {
     return ['[기도제목] ' + title].concat(prayers.map(function (p) { return prayerBlock(prayerName(p), p); })).join('\n\n');
+  }
+  // v18: '현황 → 날짜별 기록' 보고서. 개별 잠금 셀이 셀리더 전체 열기 상태가 아니면 기도제목 본문을 절대 넣지 않는다.
+  //  (본인 비밀번호로 자기 카드만 연 상태에서도 날짜별 기록에는 [출석]만 + 잠금 안내 한 줄)
+  var LOCKED_PRAYER_NOTICE = '[기도제목] 🔒 셀리더 비밀번호를 입력하면 볼 수 있어요.';
+  function dateReportText(date, forDisplay) {
+    var attMap = S.att[date] || {};
+    var base = attendanceReport(S.cell, date, S.members, attMap);
+    if (prayerCopyLocked()) {
+      return forDisplay ? (base + '\n\n' + LOCKED_PRAYER_NOTICE) : base;
+    }
+    var weekPrayers = (S.prayers || []).filter(function (p) { return prayerWeekOf(p) === date && p.cell_id === S.cellId; });
+    return base + '\n\n' + prayerReport(S.cell, date, S.members, weekPrayers);
   }
 
   /* ---------------- crypto ---------------- */
@@ -1245,6 +1257,7 @@
     toast('응답된 기도로 옮겼어요.');
   }
   function toggleCardUrgent(memberId, checked) {
+    if (prayerLockEnabled() && !S.memberKeys[memberId]) return;
     var list = S.prayersCache[S.cellId];
     if (!list) return;
     var week = S.date;
@@ -1537,7 +1550,8 @@
         var open = S.openDate === d;
         var body = '';
         if (open) {
-          var report = attendanceReport(S.cell, d, S.members, attMap) + '\n\n' + prayerReport(S.cell, d, S.members, weekPrayers);
+          // v18: 잠긴 셀(셀리더 전체 열기 전)은 [출석] + 잠금 안내 한 줄만. 기도제목 본문은 절대 넣지 않는다.
+          var report = dateReportText(d, true);
           body = '<div class="history-body">' +
             '<pre class="report">' + esc(report) + '</pre>' +
             '<div class="history-actions">' +
@@ -1743,6 +1757,7 @@
       var id = form.getAttribute('data-id');
       var p = findPrayerById(id);
       if (!p) { closeSheet(); return; }
+      if (!isPrayerReadable(p)) { closeSheet(); toast('잠긴 기도제목은 셀리더만 수정할 수 있어요.'); return; }
       p.enc = prayerLockEnabled() ? await encPrayerFor(p.member_id, content) : await encPrayer(p.cell_id, content);
       p.content = content;
       saveCellPrayers(p.cell_id);
@@ -1755,6 +1770,7 @@
   async function togglePrayer(id) {
     var p = findPrayerById(id);
     if (!p) return;
+    if (!isPrayerReadable(p)) { toast('잠긴 기도제목은 셀리더만 변경할 수 있어요.'); return; }
     p.status = p.status === 'answered' ? 'ongoing' : 'answered';
     saveCellPrayers(p.cell_id);
     toast(p.status === 'answered' ? '응답된 기도로 옮겼어요.' : '진행 중인 기도로 되돌렸어요.');
@@ -1764,6 +1780,7 @@
   function askDeletePrayer(id) {
     var p = findPrayerById(id);
     if (!p) return;
+    if (!isPrayerReadable(p)) { toast('잠긴 기도제목은 셀리더만 삭제할 수 있어요.'); return; }
     openConfirm({
       title: '기도제목을 삭제할까요?',
       description: prayerName(p) + ' 님의 기도제목이 지워지고 되돌릴 수 없어요.',
@@ -1792,6 +1809,11 @@
   }
 
   async function copyPrayerList() {
+    // v18: 개별 잠금 셀에서 셀리더 전체 열기 전에는 전체 복사를 실행하지 않는다.
+    if (prayerCopyLocked()) {
+      toast('전체 기도제목 복사는 셀리더만 가능해요. 상단 ‘셀리더 전체 열기’ 후 이용해 주세요.');
+      return;
+    }
     var cellIds = S.isAdmin ? cellsInScope(S.scope, S.cell, S.cells) : [S.cellId];
     var rows = prayerRows(cellIds, S.memberFilter, 'ongoing');
     var ok = await copyText(prayerListReport(prayerListTitle(), rows));
@@ -1882,9 +1904,8 @@
   }
 
   function reportForDate(date) {
-    var attMap = S.att[date] || {};
-    var weekPrayers = (S.prayers || []).filter(function (p) { return prayerWeekOf(p) === date && p.cell_id === S.cellId; });
-    return attendanceReport(S.cell, date, S.members, attMap) + '\n\n' + prayerReport(S.cell, date, S.members, weekPrayers);
+    // v18: copy-date 복사 버튼. 잠긴 셀에서는 [출석] 내용만 복사하고 기도제목은 포함하지 않는다.
+    return dateReportText(date, false);
   }
 
   async function copyDateReport(date) {
@@ -1894,18 +1915,24 @@
   }
 
   function askDeleteDate(date) {
+    // v18: 잠긴 셀에서 날짜 삭제는 출석만 지우고, 잠긴 기도제목 레코드는 지우지 않는다(셀리더 전체 열기 상태에서만 함께 삭제).
+    var prayerLocked = prayerCopyLocked();
     openConfirm({
       title: formatSunday(date) + ' 기록을 삭제할까요?',
-      description: S.cell.leader_name + ' 셀의 이 날짜 출석과 기도제목이 모두 지워지고 되돌릴 수 없어요.',
+      description: prayerLocked
+        ? S.cell.leader_name + ' 셀의 이 날짜 출석 기록만 지워져요. 잠긴 기도제목은 지워지지 않아요.'
+        : S.cell.leader_name + ' 셀의 이 날짜 출석과 기도제목이 모두 지워지고 되돌릴 수 없어요.',
       confirmLabel: '삭제',
       destructive: true,
       onConfirm: async function () {
         delete S.att[date];
         saveAttendance();
-        var list = S.prayersCache[S.cellId] || [];
-        S.prayersCache[S.cellId] = list.filter(function (p) { return prayerWeekOf(p) !== date; });
-        saveCellPrayers(S.cellId);
-        toast('기록을 삭제했어요.');
+        if (!prayerLocked) {
+          var list = S.prayersCache[S.cellId] || [];
+          S.prayersCache[S.cellId] = list.filter(function (p) { return prayerWeekOf(p) !== date; });
+          saveCellPrayers(S.cellId);
+        }
+        toast(prayerLocked ? '출석 기록을 삭제했어요. 잠긴 기도제목은 그대로 있어요.' : '기록을 삭제했어요.');
         await afterChange();
       }
     });
@@ -2285,7 +2312,7 @@
       }
       case 'toggle-answered': S.showAnswered = !S.showAnswered; render(); break;
       case 'add-prayer': openPrayerForm('new', null); break;
-      case 'edit-prayer': { var p = findPrayerById(el.getAttribute('data-id')); if (p) openPrayerForm('edit', p); break; }
+      case 'edit-prayer': { var p = findPrayerById(el.getAttribute('data-id')); if (p && isPrayerReadable(p)) openPrayerForm('edit', p); else if (p) toast('잠긴 기도제목은 셀리더만 수정할 수 있어요.'); break; }
       case 'toggle-prayer': togglePrayer(el.getAttribute('data-id')); break;
       case 'card-answer': answerCardPrayer(el.getAttribute('data-id')); break;
       case 'unlock-member': openUnlockModal('member', el.getAttribute('data-id')); break;
