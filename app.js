@@ -2,24 +2,27 @@
  *
  * 보안 구조
  *  - window.__CELL_BUNDLE__(bundle.js)에는 46개 셀 + 관리자 데이터가 각각
- *    PBKDF2-SHA256(솔트, 반복 횟수는 번들 메타: 기본 150,000회 / 2번 셀 600,000회) + AES-256-GCM 으로 암호화된 암호문만 들어 있다.
+ *    PBKDF2-SHA256(솔트, 반복 횟수는 번들 메타: 전 46셀·관리자 600,000회) + AES-256-GCM 으로 암호화된 암호문만 들어 있다.(v20)
  *  - 비밀번호가 맞아 해당 번들이 복호화되기 전에는 명단·출석·기도제목이 메모리·DOM 어디에도 없다.
  *  - 일반 셀 세션은 자기 셀 번들만 복호화되며, 셀 전환·전체/중그룹 필터는 렌더되지 않는다.
  *  - 관리자 세션은 46셀 전체 번들을 복호화해 셀 전환·전체/현재 셀/중그룹 필터를 모두 쓴다.
  *  - 5회 연속 오답 → 5분 잠금(localStorage 유지), 세션 30일 만료, 로그아웃 시 메모리 초기화.
  *  - 새로 쓰는 출석·기도제목은 기기 localStorage에 저장. 기도제목 본문은 세션에서 받은
  *    셀별 dataKey로 AES-256-GCM 암호화해서 저장한다.
- *  - 카드형 셀에 prayer_lock(개별 비밀번호 래핑)이 있으면: 셀원마다 랜덤 memberKey를
+ *  - 카드형 셀 전용이던 3계층 보안을 v20에서 전 46셀 + 관리자에 동일 적용한다. 셀마다 prayer_lock(개별 비밀번호 래핑)이 있으면: 셀원마다 랜덤 memberKey를
  *    본인 전용 16자 비밀번호(PBKDF2-SHA256, 600,000회)와 셀리더 전용 마스터 비밀번호로부터 독립 파생한
  *    leaderKey(전용 leaderSalt 16B + PBKDF2-SHA256 600,000회)로 이중 래핑해 번들 암호문 안에 두고,
- *    기도제목 본문은 memberKey로만 AES-256-GCM 암호화해 저장한다(v16).
+ *    기도제목 본문은 memberKey로만 AES-256-GCM 암호화해 저장한다(v16, v20 전 셀 확장).
  *    셀 공통 입장 비밀번호(번들 복호화 키)만 아는 셀원은 번들 평문을 열어도 leaderKey를 파생할 수 없어
  *    memberKey·타인 기도제목을 복호화할 수 없다. 기본은 전원 잠김, 본인 비밀번호로 그 카드만,
- *    셀리더 전용 마스터 비밀번호로 9명 전체를 연다.
+ *    셀리더 전용 마스터 비밀번호로 그 셀원 전체를 연다.
  *  - 비밀번호 연속 오답은 UI 지수 백오프(3회 5초 → 4회 15초 → 5회 30초 → 6회+ 60초)로 입력을 잠시 막는다
  *    (로그인 게이트는 그에 더해 5회 오답부터 5분 잠금).
  *  - v19: 입장 게이트에 46셀 공개 선택 피커(cells_index.js — id·중그룹명·셀리더 이름만) 추가.
  *    선택한 셀의 암호문(bundle.cells[id])만 복호화 검증하고, '관리자 전체 보기'는 bundle.admin만 검증한다.
+ *  - v20: 46개 셀 전체 + 관리자에 임현우 셀(v16~v19)의 UI·기능·3계층 보안을 동일 적용.
+ *    모든 셀이 카드형 3탭(현황·출석·기도·관리), 출생연도 숨김, 다가오는 주일 기준, 중그룹 엘더 헤더,
+ *    개별 기도제목 잠금(16자 개인 / 20자 셀리더)을 쓴다. 셀별 플래그가 없는 예전 데이터도 전 셀 동일 적용으로 읽는다.
  */
 (function () {
   'use strict';
@@ -59,7 +62,7 @@
     { v: 'prayer', label: '기도', icon: 'heart' },
     { v: 'manage', label: '관리', icon: 'users' }
   ];
-  // 카드형 셀(2번 임현우 셀)은 출석·기도를 한 화면으로 합쳐 3개 탭(현황·출석·기도·관리)만 쓴다.
+  // v20: 카드형 출석·통합 탭은 전 46셀 공통(관리자만 4탭 유지) — 출석·기도를 한 화면으로 합쳐 3개 탭(현황·출석·기도·관리)만 쓴다.
   function mergedTabEnabled() { return cardUiEnabled() && !S.isAdmin; }
   function tabsForUi() {
     if (mergedTabEnabled()) return [
@@ -213,8 +216,8 @@
 
   /* ---------------- cell-logic 포팅 ---------------- */
   function isUnknownName(name) { return String(name == null ? '' : name).replace(/\?/g, '').trim() === ''; }
-  // 셀 번들에 hide_year:true 가 있는 셀은 이름 옆 출생연도 숫자를 표시하지 않는다.
-  function hidesBirthYear() { return !!(S.cell && S.cell.hide_year); }
+  // v20: 모든 셀에 동일 적용 — hide_year:false 가 명시되지 않은 셀은 이름 옆 출생연도 숫자를 표시하지 않는다.
+  function hidesBirthYear() { return !!(S.cell && S.cell.hide_year !== false); }
   // 셀 번들에 group_display 가 있으면 상단 헤더는 그 표기를 그대로 쓴다.
   function groupHeaderLabel(cell) {
     return cell && cell.group_display ? cell.group_display : (cell.group_name + ' · ' + cell.id + '번');
@@ -223,10 +226,10 @@
   function groupReportLabel(cell) {
     return cell && cell.group_display ? cell.group_display : cell.group_name;
   }
-  // 셀 번들에 prayer_weeks:true 가 있는 셀은 기도 탭에 주일 주차 바·주일별 필터·기도제목 복사를 쓴다.
-  function prayerWeeksEnabled() { return !!(S.cell && S.cell.prayer_weeks); }
-  // 셀 번들에 card_ui:true 가 있는 셀은 출석 탭을 카드형 레이아웃으로 표시한다.
-  function cardUiEnabled() { return !!(S.cell && S.cell.card_ui); }
+  // v20: 모든 셀에 동일 적용 — prayer_weeks:false 가 명시되지 않은 셀은 기도 탭에 주일 주차 바·주일별 필터·기도제목 복사를 쓴다.
+  function prayerWeeksEnabled() { return !!(S.cell && S.cell.prayer_weeks !== false); }
+  // v20: 모든 셀에 동일 적용 — card_ui:false 가 명시되지 않은 셀은 출석 탭을 카드형 레이아웃으로 표시한다.
+  function cardUiEnabled() { return !!(S.cell && S.cell.card_ui !== false); }
   // 그 셀의 명단에 얼굴 사진(avatar)이 하나라도 있으면 아바타 표시를 켠다(사진 없는 셀원은 기본 아이콘).
   function avatarsEnabled(cid) {
     var id = cid == null ? S.cellId : cid;
@@ -417,9 +420,9 @@
     var pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64ToBuf(parts[1]) }, key, b64ToBuf(parts[2]));
     return TD.decode(pt);
   }
-  // 셀원별 개별 잠금이 켜진 셀인지(카드형 셀 번들에 prayer_lock 이 있는 경우).
+  // 셀원별 개별 잠금이 켜진 셀인지(번들에 prayer_lock 이 있는 경우 — v20부터 전 46셀 공통).
   function prayerLockEnabled() {
-    return !!(S.prayerLock && S.prayerLock.v === 1 && !S.isAdmin && S.cell && S.cell.id === S.cellId);
+    return !!(S.prayerLock && S.prayerLock.v === 1 && !S.isAdmin && S.cell);
   }
   // 전체 기도제목 복사는 셀리더 전체 열기(마스터 재인증) 상태에서만 가능하다.
   function prayerCopyLocked() {
@@ -478,10 +481,11 @@
       var bits = await deriveLeaderBits(pw);
       var k = await crypto.subtle.importKey('raw', bits, { name: 'AES-GCM' }, false, ['decrypt']);
       var pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64ToBuf(lc.i) }, k, b64ToBuf(lc.c));
-      return TD.decode(pt) === 'cell2-leader-ok-v16' ? bits : null;
+      var tok = TD.decode(pt);
+      return (tok === 'cell2-leader-ok-v16' || tok === 'cell-leader-ok-v20') ? bits : null;
     } catch (e) { return null; }
   }
-  // 셀리더 전용 마스터 비밀번호 확인 후 leaderKey로만 9명의 wrap_leader를 풀어 전체 memberKey를 메모리에 올린다.
+  // 셀리더 전용 마스터 비밀번호 확인 후 leaderKey로만 그 셀원 전체의 wrap_leader를 풀어 전체 memberKey를 메모리에 올린다.
   async function unlockAllWithLeader(pw) {
     var leaderBits = await verifyLeaderPassword(pw);
     if (!leaderBits) return false;
@@ -511,7 +515,7 @@
   function getMembers(cid) {
     var base = S.allMembers.filter(function (m) { return m.cell_id === cid; }).sort(function (a, b) { return a.sort_order - b.sort_order; });
     var ov = (cid === S.cellId) ? S.roster : lsGet(K.roster + cid, {});
-    var hide = !!(cellOf(cid) && cellOf(cid).hide_year);
+    var hide = !!(cellOf(cid) && cellOf(cid).hide_year !== false);
     return base.map(function (m) {
       var out = ov && ov[m.id] ? Object.assign({}, m, ov[m.id]) : Object.assign({}, m);
       if (hide) out.birth_year = null;
