@@ -888,9 +888,7 @@
     if (prayerWeeksEnabled()) S.prayerDate = S.date;
     var weekPrayers = (S.prayers || []).filter(function (p) { return prayerWeekOf(p) === S.date; });
     var pr = tallyPrayers(weekPrayers);
-    var ongoing = prayerRows([S.cellId], S.memberFilter, 'ongoing');
-    var answered = prayerRows([S.cellId], S.memberFilter, 'answered');
-    var activeMembers = S.members.filter(function (m) { return !m.is_resting; });
+    var answered = prayerRows([S.cellId], null, 'answered');
     var counts = [['출석', t.present], ['온라인', t.online], ['결석', t.absent], ['미정', t.undecided]];
 
     var html = '<div class="stack">';
@@ -922,27 +920,15 @@
       html += '<ul class="mc-list">' + roster.map(function (m) { return memberCardHTML(m, attMap); }).join('') + '</ul>';
     }
 
-    html += '<section aria-label="기도제목">' +
-      '<h2 class="section-title">기도제목</h2>' +
-      '<div role="group" aria-label="셀원" class="chips">' +
-        '<button type="button" class="pill' + (!S.memberFilter ? ' is-selected' : '') + '" aria-pressed="' + (!S.memberFilter) + '" aria-label="셀원 전체" data-act="member" data-id="">전체</button>' +
-        activeMembers.map(function (m) {
-          var av = avatarHTML(m, 'ava-chip');
-          return '<button type="button" class="pill' + (S.memberFilter === m.id ? ' is-selected' : '') + (av ? ' has-ava' : '') + '" aria-pressed="' + (S.memberFilter === m.id) + '" data-act="member" data-id="' + esc(m.id) + '">' +
-            av + '<span>' + esc(displayName({ name: m.name, birth_year: null })) + '</span></button>';
-        }).join('') +
-      '</div>' +
-      '<div class="section-head"><h2>진행 중 ' + ongoing.length + '</h2></div>' +
-      (ongoing.length === 0
-        ? '<p class="empty">' + formatSunday(S.date) + '에는 진행 중인 기도제목이 없어요.</p>'
-        : '<ul class="prayer-list">' + ongoing.map(prayerItemHTML).join('') + '</ul>') +
-      '<button type="button" class="answered-toggle mt-2" aria-expanded="' + (S.showAnswered ? 'true' : 'false') + '" data-act="toggle-answered">응답된 기도 (' + answered.length + ')' + ic('chevron-down') + '</button>' +
+    // 카드형 통합 화면: 카드의 기도제목 입력칸과 겹치는 '진행 중' 영역·필터 칩·추가 버튼은 두지 않고,
+    // 겹치지 않는 '응답된 기도' 아코디언만 카드 아래에 둔다.
+    html += '<section aria-label="응답된 기도">' +
+      '<button type="button" class="answered-toggle" aria-expanded="' + (S.showAnswered ? 'true' : 'false') + '" data-act="toggle-answered">응답된 기도 (' + answered.length + ')' + ic('chevron-down') + '</button>' +
       (S.showAnswered
         ? '<div class="mt-2">' + (answered.length === 0
             ? '<p class="empty-plain">아직 응답된 기도가 없어요.</p>'
             : '<ul class="prayer-list">' + answered.map(prayerItemHTML).join('') + '</ul>') + '</div>'
         : '') +
-      '<button type="button" class="btn btn-ink btn-block h14 mt-2" data-act="add-prayer"' + (activeMembers.length === 0 ? ' disabled' : '') + '>' + ic('plus') + '기도제목 추가</button>' +
       '</section>';
 
     html += '<div class="grid2">' +
@@ -982,7 +968,11 @@
     }).join('') + '</div>';
     html += '<label class="mc-label"><span class="mc-cap">기도제목</span>' +
       '<textarea class="mc-input" rows="2" maxlength="500" placeholder="기도제목을 입력해 주세요" data-card-prayer="' + esc(m.id) + '">' + esc(rec ? rec.content || '' : '') + '</textarea></label>';
-    html += '<label class="mc-check"><input type="checkbox" data-urgent="' + esc(m.id) + '"' + (rec && rec.urgent ? ' checked' : '') + '><span>긴급 기도</span></label>';
+    var hasPrayer = !!(rec && rec.content && rec.content.trim());
+    html += '<div class="mc-foot">' +
+      '<label class="mc-check"><input type="checkbox" data-urgent="' + esc(m.id) + '"' + (rec && rec.urgent ? ' checked' : '') + '><span>긴급 기도</span></label>' +
+      '<button type="button" class="mc-answer" data-act="card-answer" data-id="' + esc(m.id) + '"' + (hasPrayer ? '' : ' hidden') + '>' + ic('check') + '응답 완료</button>' +
+    '</div>';
     html += '</li>';
     return html;
   }
@@ -1021,6 +1011,22 @@
     }, function () {
       saveCellPrayers(S.cellId);
     });
+  }
+  // 카드의 기도제목을 '응답됨'으로 옮긴다. 카드 입력칸은 비워지고 아래 '응답된 기도 (N)'에 나타난다.
+  async function answerCardPrayer(memberId) {
+    if (!S.prayersCache[S.cellId]) await ensureCellPrayers(S.cellId);
+    await flushCardPrayer(memberId);
+    var list = S.prayersCache[S.cellId];
+    if (!list) return;
+    var week = S.date;
+    var mine = ongoingPrayersOf(memberId, week).filter(function (p) { return p.content && p.content.trim(); });
+    if (!mine.length) { toast('응답할 기도제목이 없어요.'); return; }
+    mine[0].status = 'answered';
+    S.prayers = list;
+    saveCellPrayers(S.cellId);
+    S.showAnswered = true;
+    render();
+    toast('응답된 기도로 옮겼어요.');
   }
   function toggleCardUrgent(memberId, checked) {
     var list = S.prayersCache[S.cellId];
@@ -1861,6 +1867,7 @@
       case 'add-prayer': openPrayerForm('new', null); break;
       case 'edit-prayer': { var p = findPrayerById(el.getAttribute('data-id')); if (p) openPrayerForm('edit', p); break; }
       case 'toggle-prayer': togglePrayer(el.getAttribute('data-id')); break;
+      case 'card-answer': answerCardPrayer(el.getAttribute('data-id')); break;
       case 'delete-prayer': askDeletePrayer(el.getAttribute('data-id')); break;
       case 'copy-list': copyPrayerList(); break;
       case 'cell-picker': openCellPicker(); break;
@@ -1921,6 +1928,10 @@
       cardPrayerPending[pid] = t.value;
       if (cardPrayerTimers[pid]) clearTimeout(cardPrayerTimers[pid]);
       cardPrayerTimers[pid] = setTimeout(function () { flushCardPrayer(pid); }, 450);
+      // 내용이 있을 때만 카드의 '응답 완료' 버튼을 보여 준다(재렌더 없이 바로 반영).
+      var card = t.closest ? t.closest('.member-card') : null;
+      var ansBtn = card ? card.querySelector('.mc-answer') : null;
+      if (ansBtn) ansBtn.hidden = !String(t.value || '').trim();
     }
   }
   function onChange(e) {

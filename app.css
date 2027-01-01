@@ -369,5 +369,11 @@ select.input { appearance: none; -webkit-appearance: none; padding-right: 32px;
 .mc-input { display: block; width: 100%; min-height: 62px; border-radius: 12px; border: 1px solid var(--input); background: var(--card); padding: 9px 12px; font-size: 15px; line-height: 1.45; color: var(--foreground); outline: none; resize: vertical; }
 .mc-input::placeholder { color: var(--muted-foreground); opacity: .8; }
 .mc-input:focus { border-color: var(--ring); box-shadow: 0 0 0 3px color-mix(in oklab, var(--ring) 28%, transparent); }
+.mc-foot { margin-top: 10px; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .mc-check { margin-top: 10px; display: flex; align-items: center; gap: 9px; min-height: 40px; padding: 0 2px; font-size: 15px; font-weight: 600; }
+.mc-foot .mc-check { margin-top: 0; flex: 1 1 auto; min-width: 0; }
 .mc-check input { width: 22px; height: 22px; margin: 0; accent-color: var(--destructive); }
+.mc-answer { flex: none; display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: 36px; min-height: 36px; padding: 0 12px; border-radius: 999px; background: var(--primary); color: var(--primary-foreground); font-size: 13px; font-weight: 700; white-space: nowrap; transition: background-color .15s ease, transform .06s ease; }
+.mc-answer:active { transform: scale(.96); }
+.mc-answer .ic { width: 15px; height: 15px; }
+.mc-answer[hidden] { display: none; }
