@@ -424,3 +424,12 @@ select.input { appearance: none; -webkit-appearance: none; padding-right: 32px;
 @keyframes shake { 0%, 100% { transform: translateX(0); } 20% { transform: translateX(-8px); } 40% { transform: translateX(7px); } 60% { transform: translateX(-5px); } 80% { transform: translateX(3px); } }
 .prayer-locked-row { display: flex; align-items: center; gap: 8px; border-radius: 16px; background: var(--muted); color: var(--muted-foreground); padding: 14px 12px; font-size: 14px; font-weight: 700; }
 .btn.is-leader-only { background: color-mix(in oklab, var(--primary) 62%, var(--card)); }
+
+/* ---------- v21: 4자리 숫자 비밀번호·개인 비밀번호 변경 ---------- */
+#pinChangeForm { display: flex; flex-direction: column; gap: 10px; }
+.pc-override { display: flex; align-items: center; justify-content: space-between; gap: 8px; border-radius: 12px; background: var(--muted); padding: 8px 8px 8px 12px; }
+.pc-override[hidden] { display: none; }
+.pc-override p { margin: 0; }
+.pc-override .btn { flex: none; height: 36px; min-height: 36px; padding: 0 10px; font-size: 13px; white-space: nowrap; }
+.mc-pinbtn { padding: 0 10px; font-size: 12px; }
+

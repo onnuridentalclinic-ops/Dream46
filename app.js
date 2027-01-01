@@ -2,7 +2,7 @@
  *
  * 보안 구조
  *  - window.__CELL_BUNDLE__(bundle.js)에는 46개 셀 + 관리자 데이터가 각각
- *    PBKDF2-SHA256(솔트, 반복 횟수는 번들 메타: 전 46셀·관리자 600,000회) + AES-256-GCM 으로 암호화된 암호문만 들어 있다.(v20)
+ *    PBKDF2-SHA256(솔트, 반복 횟수는 번들 메타: 전 46셀·관리자 600,000회) + AES-256-GCM 으로 암호화된 암호문만 들어 있다.(v21 — 입장·셀리더·개인·관리자 비밀번호 전부 숫자 4자리)
  *  - 비밀번호가 맞아 해당 번들이 복호화되기 전에는 명단·출석·기도제목이 메모리·DOM 어디에도 없다.
  *  - 일반 셀 세션은 자기 셀 번들만 복호화되며, 셀 전환·전체/중그룹 필터는 렌더되지 않는다.
  *  - 관리자 세션은 46셀 전체 번들을 복호화해 셀 전환·전체/현재 셀/중그룹 필터를 모두 쓴다.
@@ -10,7 +10,7 @@
  *  - 새로 쓰는 출석·기도제목은 기기 localStorage에 저장. 기도제목 본문은 세션에서 받은
  *    셀별 dataKey로 AES-256-GCM 암호화해서 저장한다.
  *  - 카드형 셀 전용이던 3계층 보안을 v20에서 전 46셀 + 관리자에 동일 적용한다. 셀마다 prayer_lock(개별 비밀번호 래핑)이 있으면: 셀원마다 랜덤 memberKey를
- *    본인 전용 16자 비밀번호(PBKDF2-SHA256, 600,000회)와 셀리더 전용 마스터 비밀번호로부터 독립 파생한
+ *    본인 전용 4자리 숫자 비밀번호(PBKDF2-SHA256, 600,000회)와 셀리더 전용 4자리 숫자 마스터 비밀번호로부터 독립 파생한
  *    leaderKey(전용 leaderSalt 16B + PBKDF2-SHA256 600,000회)로 이중 래핑해 번들 암호문 안에 두고,
  *    기도제목 본문은 memberKey로만 AES-256-GCM 암호화해 저장한다(v16, v20 전 셀 확장).
  *    셀 공통 입장 비밀번호(번들 복호화 키)만 아는 셀원은 번들 평문을 열어도 leaderKey를 파생할 수 없어
@@ -22,7 +22,11 @@
  *    선택한 셀의 암호문(bundle.cells[id])만 복호화 검증하고, '관리자 전체 보기'는 bundle.admin만 검증한다.
  *  - v20: 46개 셀 전체 + 관리자에 임현우 셀(v16~v19)의 UI·기능·3계층 보안을 동일 적용.
  *    모든 셀이 카드형 3탭(현황·출석·기도·관리), 출생연도 숨김, 다가오는 주일 기준, 중그룹 엘더 헤더,
- *    개별 기도제목 잠금(16자 개인 / 20자 셀리더)을 쓴다. 셀별 플래그가 없는 예전 데이터도 전 셀 동일 적용으로 읽는다.
+ *    개별 기도제목 잠금(4자리 개인 / 4자리 셀리더)을 쓴다. 셀별 플래그가 없는 예전 데이터도 전 셀 동일 적용으로 읽는다.
+ *  - v21: 편의성을 위해 전 458개 비밀번호(관리자 1·셀 입장 46·셀리더 46·셀원 개인 365)를 숫자 4자리로 교체.
+ *    입력칸은 inputmode="numeric" maxlength="4" pattern="[0-9]*"로 휴대폰 숫자 키패드를 띄운다.
+ *    개인은 '관리' 탭에서 본인 4자리 비밀번호를 바꿀 수 있고, 바꾼 번호는 이 기기 localStorage에만
+ *    새 salt로 다시 래핑해 저장한다(memberKey는 그대로 → 기존 기도제목·셀리더 마스터 열람 유지).
  */
 (function () {
   'use strict';
@@ -43,7 +47,8 @@
     att: 'dc.v1.att.',
     prayers: 'dc.v1.prayers.',
     roster: 'dc.v1.roster.',
-    unlockBackoff: 'dc.v1.unlockBackoff'
+    unlockBackoff: 'dc.v1.unlockBackoff',
+    pwOverride: 'dc.v1.pw_override.'
   };
 
   var STATUSES = [
@@ -250,6 +255,8 @@
   }
   function telHref(phone) { return String(phone || '').replace(/[^0-9+]/g, ''); }
   function newPrayerId() { return 'p' + Date.now() + Math.random().toString(36).slice(2, 8); }
+  // v21: 비밀번호는 전부 숫자 4자리(0000~9999)다.
+  function isFourDigits(v) { return /^\d{4}$/.test(String(v == null ? '' : v)); }
   // 다가오는 주일(오늘부터 가장 가까운 일요일, 일요일 당일이면 오늘).
   function upcomingSunday(d) {
     var t = new Date((d || new Date()).getTime() + 324e5);
@@ -436,6 +443,25 @@
     var m = memberOfCell(memberId);
     return m && m.prayer_key_wrap ? m.prayer_key_wrap : null;
   }
+  // v21: 이 기기에서 바꾼 개인 비밀번호(localStorage 오버라이드, dc.v1.pw_override.{셀}.{셀원}).
+  //  새 독립 salt 16B + PBKDF2-SHA256 600,000회로 memberKey(32B)를 AES-256-GCM 래핑한 값만 둔다(평문 없음).
+  function pwOverrideKey(cid, memberId) { return K.pwOverride + cid + '.' + memberId; }
+  function readPwOverride(memberId) {
+    if (!S.cellId) return null;
+    var o = lsGet(pwOverrideKey(S.cellId, memberId), null);
+    if (!o || typeof o !== 'object' || o.v !== 1) return null;
+    if (!isB64(o.s) || !isB64(o.i) || !isB64(o.c)) return null;
+    return o;
+  }
+  function hasPwOverride(memberId) { return !!readPwOverride(memberId); }
+  // 이 기기에서 바꾼 비밀번호가 있으면 그 래핑을, 없으면 번들의 처음 래핑을 쓴다.
+  //  어느 쪽이든 같은 memberKey를 풀어 주므로 기존 기도제목(m1:...) 암호문은 그대로 복호화된다.
+  function effectivePinWrapOf(memberId) {
+    var o = readPwOverride(memberId);
+    if (o) return { s: o.s, i: o.i, c: o.c, iter: o.iter || (S.prayerLock && S.prayerLock.iter) || ITER };
+    var wrap = memberWrapOf(memberId);
+    return wrap && wrap.pin ? wrap.pin : null;
+  }
   function isPrayerReadable(p) {
     if (!prayerLockEnabled()) return true;
     if (p.cell_id !== S.cellId) return true;
@@ -446,18 +472,24 @@
     if (!isPrayerReadable(p)) return !!p.enc;
     return !!(p.content && String(p.content).trim());
   }
-  // 본인 16자 비밀번호 → PBKDF2(prayer_key_wrap.pin.iter) → wrap_pin 해제 → memberKey
-  async function unlockMemberWithPin(memberId, pin) {
-    var wrap = memberWrapOf(memberId);
-    if (!wrap || !wrap.pin) return false;
-    var iter = wrap.pin.iter || (S.prayerLock && S.prayerLock.iter) || ITER;
+  // 본인 4자리 비밀번호 → PBKDF2(pin.iter) → wrap_pin 해제 → memberKey(32B). 틀리면 null.
+  //  이 기기에서 비밀번호를 바꾼 기록이 있으면 그 오버라이드 래핑으로 검증한다.
+  async function verifyPinForMemberKey(memberId, pin) {
+    var wrap = effectivePinWrapOf(memberId);
+    if (!wrap) return null;
+    var iter = wrap.iter || (S.prayerLock && S.prayerLock.iter) || ITER;
     var bits;
-    try { bits = await deriveBits(pin, wrap.pin.s, iter); } catch (e) { return false; }
+    try { bits = await deriveBits(pin, wrap.s, iter); } catch (e) { return null; }
     var raw;
     try {
       var k = await crypto.subtle.importKey('raw', bits, { name: 'AES-GCM' }, false, ['decrypt']);
-      raw = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64ToBuf(wrap.pin.i) }, k, b64ToBuf(wrap.pin.c));
-    } catch (e) { return false; }
+      raw = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64ToBuf(wrap.i) }, k, b64ToBuf(wrap.c));
+    } catch (e) { return null; }
+    return new Uint8Array(raw);
+  }
+  async function unlockMemberWithPin(memberId, pin) {
+    var raw = await verifyPinForMemberKey(memberId, pin);
+    if (!raw || raw.length !== 32) return false;
     try {
       S.memberKeys[memberId] = await crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
       S.unlockSrc[memberId] = 'pin';
@@ -482,7 +514,7 @@
       var k = await crypto.subtle.importKey('raw', bits, { name: 'AES-GCM' }, false, ['decrypt']);
       var pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64ToBuf(lc.i) }, k, b64ToBuf(lc.c));
       var tok = TD.decode(pt);
-      return (tok === 'cell2-leader-ok-v16' || tok === 'cell-leader-ok-v20') ? bits : null;
+      return (tok === 'cell2-leader-ok-v16' || tok === 'cell-leader-ok-v20' || tok === 'cell-leader-ok-v21') ? bits : null;
     } catch (e) { return null; }
   }
   // 셀리더 전용 마스터 비밀번호 확인 후 leaderKey로만 그 셀원 전체의 wrap_leader를 풀어 전체 memberKey를 메모리에 올린다.
@@ -895,7 +927,7 @@
     var bad = locked || gate.left != null;
     input.setAttribute('aria-invalid', bad ? 'true' : 'false');
     input.disabled = locked || gate.busy;
-    submit.disabled = locked || gate.busy || !input.value || !gate.selected;
+    submit.disabled = locked || gate.busy || !isFourDigits(input.value) || !gate.selected;
     submit.textContent = gate.busy ? '확인 중…' : '들어가기';
     if (locked) startGateTimer();
   }
@@ -971,7 +1003,7 @@
     app.innerHTML = '<main class="gate">' +
       '<img src="icons/icon-192.png" alt="" width="64" height="64" class="gate-icon">' +
       '<h1 class="gate-title">셀 출석·기도제목</h1>' +
-      '<p class="gate-sub">소속 셀을 고르고 공통 입장 비밀번호를 입력해 주세요.</p>' +
+      '<p class="gate-sub">소속 셀을 고르고 4자리 숫자 비밀번호를 입력해 주세요.</p>' +
       '<form id="gateForm" class="gate-form" novalidate autocomplete="off">' +
         '<p id="cellFieldLabel" class="gate-label">소속 셀</p>' +
         '<button type="button" id="cellField" class="cell-field" data-act="gate-open-picker" aria-haspopup="dialog" aria-labelledby="cellFieldLabel cellFieldText">' +
@@ -979,7 +1011,7 @@
         '</button>' +
         '<label for="pw" id="pwLabel" class="gate-label gate-label-pw">셀 공통 입장 비밀번호</label>' +
         '<div class="pw-wrap">' +
-          '<input id="pw" name="password" type="password" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="200" class="input pw-input" aria-describedby="pw-msg" aria-invalid="false">' +
+          '<input id="pw" name="password" type="password" inputmode="numeric" pattern="[0-9]*" enterkeyhint="go" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="4" placeholder="4자리 숫자 비밀번호" class="input pw-input" aria-describedby="pw-msg" aria-invalid="false">' +
           '<button type="button" id="pwEye" class="btn btn-ghost icon-btn pw-eye" aria-label="비밀번호 보기">' + ic('eye') + '</button>' +
         '</div>' +
         '<div id="pw-msg" class="gate-msg" role="alert" aria-live="polite"></div>' +
@@ -1007,7 +1039,7 @@
     if (lk.until > Date.now()) { updateGateUI(); return; }
     if (!gate.selected) { updateGateUI(); return; }
     var pw = input.value;
-    if (!pw) return;
+    if (!isFourDigits(pw)) { updateGateUI(); return; }
     gate.busy = true;
     gate.left = null;
     updateGateUI();
@@ -1302,7 +1334,8 @@
         '<label class="mc-check"><input type="checkbox" data-urgent="' + esc(m.id) + '"' + (rec && rec.urgent ? ' checked' : '') + '><span>긴급 기도</span></label>' +
         '<button type="button" class="mc-answer" data-act="card-answer" data-id="' + esc(m.id) + '"' + (hasPrayer ? '' : ' hidden') + '>' + ic('check') + '응답 완료</button>' +
         (prayerLockEnabled() && S.unlockSrc[m.id] === 'pin'
-          ? '<button type="button" class="mc-lockbtn" data-act="lock-member" data-id="' + esc(m.id) + '" aria-label="' + esc(dn) + ' 기도제목 다시 잠그기">' + ic('lock') + '잠그기</button>'
+          ? '<button type="button" class="mc-lockbtn mc-pinbtn" data-act="change-pin" data-id="' + esc(m.id) + '" aria-label="' + esc(dn) + ' 기도제목 비밀번호 변경">비번 변경</button>' +
+            '<button type="button" class="mc-lockbtn" data-act="lock-member" data-id="' + esc(m.id) + '" aria-label="' + esc(dn) + ' 기도제목 다시 잠그기">' + ic('lock') + '잠그기</button>'
           : '') +
       '</div>';
     }
@@ -1712,6 +1745,18 @@
       }).join('') + '</ul>' +
       '<p class="tiny muted mt-2" style="padding:0 4px">이름이 「확인필요」로 표시된 칸은 사진 판독이 불확실한 칸이에요. 연필 버튼으로 바로 보완할 수 있어요.</p>' +
       '</section>';
+
+    // v21: 개인 기도제목 잠금 4자리 비밀번호 변경 (일반 셀 입장에서만 — 관리자는 개별 잠금을 쓰지 않는다)
+    if (prayerLockEnabled()) {
+      html += '<section aria-labelledby="pinchange-title">' +
+        '<h2 id="pinchange-title" class="section-title">내 기도제목 비밀번호 변경</h2>' +
+        '<div class="card info-card pinchange-card">' +
+          '<p>기도제목 잠금에 쓰는 본인 <b>4자리 숫자 비밀번호</b>를 바꿀 수 있어요.</p>' +
+          '<p class="muted">서버가 없는 오프라인 앱이라 바꾼 번호는 이 기기에서만 적용돼요. 마음에 안 들면 처음 받은 번호로 되돌릴 수 있고, 셀리더 비밀번호는 그대로예요.</p>' +
+          '<button type="button" class="btn btn-primary btn-block" data-act="change-pin">' + ic('lock') + '기도제목 비밀번호 변경</button>' +
+        '</div>' +
+        '</section>';
+    }
 
     html += '<section aria-labelledby="offline-title">' +
       '<h2 id="offline-title" class="section-title">완전 오프라인 독립형 앱 (아이폰/PWA)</h2>' +
@@ -2220,7 +2265,7 @@
     if (rerender) render();
   }
 
-  /* ---------------- v12+: 기도제목 개별 잠금 모달/해제/잠금 (v16: 16자 개인/20자 셀리더 전용 분리·지수 백오프) ---------------- */
+  /* ---------------- v12+: 기도제목 개별 잠금 모달/해제/잠금 (v21: 4자리 숫자 개인/4자리 숫자 셀리더 전용 분리·지수 백오프) ---------------- */
   // 오답 지수 백오프(ms): 3회 5초 → 4회 15초 → 5회 30초 → 6회 이상 60초. 연속 오답 수는 성공하면 초기화.
   function backoffMs(n) {
     if (n >= 6) return 60000;
@@ -2272,13 +2317,13 @@
     var dn = m ? displayName(m) : '';
     var title = isLeader ? '셀리더 전용 인증' : dn + ' 님 기도제목 잠금 해제';
     var desc = isLeader
-      ? '셀리더 전용 마스터 비밀번호(20자)를 입력해 주세요. 셀 공통 입장 비밀번호와는 다른 비밀번호예요.'
-      : '본인 전용 비밀번호(16자)를 입력해 주세요.';
+      ? '셀리더 전용 4자리 숫자 비밀번호를 입력해 주세요. 셀 공통 입장 비밀번호와는 다른 비밀번호예요.'
+      : '본인 전용 4자리 숫자 비밀번호를 입력해 주세요.';
     var html = '<form id="unlockForm" data-kind="' + (isLeader ? 'leader' : 'member') + '" data-id="' + esc(isLeader ? '' : memberId) + '" novalidate autocomplete="off">' +
       '<p class="sheet-desc">' + esc(desc) + '</p>' +
       '<label for="unlockPin" class="gate-label">' + (isLeader ? '셀리더 전용 마스터 비밀번호' : '본인 전용 비밀번호') + '</label>' +
       '<div class="pw-wrap">' +
-        '<input id="unlockPin" name="pin" class="input pw-input" type="password" maxlength="64" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-describedby="unlockError" aria-invalid="false" placeholder="' + (isLeader ? '20자 마스터 비밀번호' : '16자 비밀번호') + '">' +
+        '<input id="unlockPin" name="pin" class="input pw-input" type="password" inputmode="numeric" pattern="[0-9]*" enterkeyhint="done" maxlength="4" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-describedby="unlockError" aria-invalid="false" placeholder="4자리 숫자 비밀번호">' +
         '<button type="button" id="unlockEye" class="btn btn-ghost icon-btn pw-eye" aria-label="비밀번호 보기">' + ic('eye') + '</button>' +
       '</div>' +
       '<p class="error-text" id="unlockError" role="alert" hidden></p>' +
@@ -2311,7 +2356,6 @@
     var input = form.querySelector('#unlockPin');
     var errEl = form.querySelector('#unlockError');
     var btn = form.querySelector('#unlockSubmit');
-    var need = kind === 'leader' ? 20 : 16;
     if (unlockWaitSec() > 0) { startUnlockBackoff(); return; }
     var pin = String(input.value || '');
     function fail(msg) {
@@ -2335,7 +2379,7 @@
       fail('비밀번호가 맞지 않아요. 다시 입력해 주세요.');
       if (ms > 0) startUnlockBackoff();
     }
-    if (pin.length !== need) { fail('비밀번호는 ' + need + '자예요. 다시 확인해 주세요.'); return; }
+    if (!isFourDigits(pin)) { fail('비밀번호는 4자리 숫자예요. 다시 확인해 주세요.'); return; }
     if (btn) { btn.disabled = true; btn.textContent = '확인 중…'; }
     if (kind === 'leader') {
       var okL = await unlockAllWithLeader(pin);
@@ -2374,6 +2418,164 @@
     for (var i = 0; i < list.length; i++) list[i].content = '';
     render();
     toast('기도제목을 모두 잠갔어요.');
+  }
+
+  /* ---------------- v21: 개인 기도제목 4자리 비밀번호 변경(이 기기에서만) ---------------- */
+  // 서버가 없는 오프라인 앱이라 바꾼 비밀번호는 이 기기의 localStorage(dc.v1.pw_override.{셀}.{셀원})에만 저장한다.
+  //  - 저장 내용은 새 독립 salt 16B + PBKDF2-SHA256 600,000회로 다시 래핑한 memberKey(AES-256-GCM)뿐(평문 비번·memberKey 없음).
+  //  - 번들의 wrap.leader 는 건드리지 않으니 셀리더 마스터 비밀번호 열람 권한은 그대로다.
+  //  - memberKey 자체는 그대로라 기존에 이 기기에 저장된 기도제목 암호문(m1:...)도 100% 복호화된다.
+  function openPinChangeModal(memberId) {
+    if (!prayerLockEnabled()) { toast('기도제목 잠금을 쓰는 셀에서만 바꿀 수 있어요.'); return; }
+    var preselect = memberId || '';
+    if (!preselect) {
+      // 이미 열려 있는 셀원이 있으면 그 사람을 기본 선택한다(본인 비번으로 연 사람 우선).
+      var opened = S.members.filter(function (m) { return !!S.memberKeys[m.id]; });
+      if (opened.length) {
+        opened.sort(function (a, b) { return (S.unlockSrc[a.id] === 'pin' ? 0 : 1) - (S.unlockSrc[b.id] === 'pin' ? 0 : 1); });
+        preselect = opened[0].id;
+      }
+    }
+    if (preselect && !memberOfCell(preselect)) preselect = '';
+    var opts = '<option value="">셀원을 선택해 주세요</option>' + S.members.map(function (m) {
+      var dn = displayName(m);
+      return '<option value="' + esc(m.id) + '"' + (m.id === preselect ? ' selected' : '') + '>' + esc(dn) + (m.is_leader ? ' (셀리더)' : '') + '</option>';
+    }).join('');
+    var attrs = ' inputmode="numeric" pattern="[0-9]*" maxlength="4" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" class="input pw-input" type="password"';
+    var html = '<form id="pinChangeForm" novalidate autocomplete="off">' +
+      '<p class="sheet-desc">기도제목 잠금에 쓰는 본인 4자리 숫자 비밀번호를 바꿔요.</p>' +
+      '<label class="field">셀원<select class="input" id="pc-member" name="member">' + opts + '</select></label>' +
+      '<label class="field">현재 4자리 비밀번호<input id="pc-current" name="current"' + attrs + ' enterkeyhint="next" placeholder="현재 4자리 숫자"></label>' +
+      '<label class="field">새 4자리 비밀번호<input id="pc-new" name="new"' + attrs + ' enterkeyhint="next" placeholder="새 4자리 숫자"></label>' +
+      '<label class="field">새 비밀번호 확인<input id="pc-confirm" name="confirm"' + attrs + ' enterkeyhint="done" placeholder="새 4자리 숫자 한 번 더"></label>' +
+      '<div id="pc-override-box" class="pc-override" hidden>' +
+        '<p id="pc-override-note" class="tiny muted"></p>' +
+        '<button type="button" id="pcReset" class="btn btn-outline" data-act="reset-pin-override">초기 번호로 되돌리기</button>' +
+      '</div>' +
+      '<p class="tiny muted">서버가 없는 오프라인 앱이라 변경한 비밀번호는 이 기기에서만 적용돼요. 셀리더 비밀번호는 그대로라 셀리더는 계속 셀 전체 기도제목을 열 수 있어요.</p>' +
+      '<p class="error-text" id="pc-error" role="alert" hidden></p>' +
+      '<div class="sheet-actions">' +
+        '<button type="button" class="btn btn-secondary" data-act="sheet-close">취소</button>' +
+        '<button type="submit" class="btn btn-primary" id="pcSubmit">비밀번호 변경</button>' +
+      '</div>' +
+    '</form>';
+    openSheet({ title: '내 기도제목 비밀번호 변경', html: html });
+    updatePinOverrideUI();
+    setTimeout(function () {
+      var sel = document.getElementById('pc-member');
+      var focusEl = (sel && sel.value) ? document.getElementById('pc-current') : sel;
+      if (focusEl) { try { focusEl.focus(); } catch (e) {} }
+    }, 60);
+  }
+  function updatePinOverrideUI() {
+    var form = document.getElementById('pinChangeForm');
+    if (!form) return;
+    var sel = form.querySelector('#pc-member');
+    var box = form.querySelector('#pc-override-box');
+    var note = form.querySelector('#pc-override-note');
+    if (!box) return;
+    var mid = sel ? sel.value : '';
+    if (mid && hasPwOverride(mid)) {
+      box.hidden = false;
+      if (note) note.textContent = '이 기기에서 바꾼 비밀번호를 쓰고 있어요.';
+    } else {
+      box.hidden = true;
+    }
+  }
+  // 비밀번호 오답 카운트·지수 백오프(잠금 해제 모달과 같은 기준: 3회 5초 → 4회 15초 → 5회 30초 → 6회+ 60초).
+  function recordPinBackoff() {
+    var b = unlockBackoffSnapshot();
+    b.n = (b.n || 0) + 1;
+    var ms = backoffMs(b.n);
+    if (ms > 0) b.until = Date.now() + ms;
+    lsSet(K.unlockBackoff, b);
+    return ms;
+  }
+  async function handlePinChange(form) {
+    var errEl = form.querySelector('#pc-error');
+    var btn = form.querySelector('#pcSubmit');
+    var sel = form.querySelector('#pc-member');
+    var curEl = form.querySelector('#pc-current');
+    var newEl = form.querySelector('#pc-new');
+    var cfmEl = form.querySelector('#pc-confirm');
+    function fail(msg) {
+      if (errEl) { errEl.hidden = false; errEl.textContent = msg; }
+      if (btn) { btn.disabled = false; btn.textContent = '비밀번호 변경'; }
+    }
+    if (errEl) { errEl.hidden = true; errEl.textContent = ''; }
+    var memberId = sel ? sel.value : '';
+    if (!memberId) { fail('셀원을 선택해 주세요.'); return; }
+    if (!memberOfCell(memberId)) { fail('셀원을 찾을 수 없어요.'); return; }
+    var left = unlockWaitSec();
+    if (left > 0) { fail('비밀번호를 여러 번 틀렸어요. ' + left + '초 뒤에 다시 시도해 주세요.'); return; }
+    var cur = String(curEl.value || '');
+    var np = String(newEl.value || '');
+    var cf = String(cfmEl.value || '');
+    if (!isFourDigits(cur)) { fail('현재 4자리 숫자 비밀번호를 입력해 주세요.'); return; }
+    if (!isFourDigits(np)) { fail('새 비밀번호는 4자리 숫자로 정해 주세요.'); return; }
+    if (np !== cf) { fail('새 비밀번호 두 칸이 서로 달라요. 다시 확인해 주세요.'); return; }
+    if (np === cur) { fail('지금 쓰는 비밀번호와 다른 번호로 정해 주세요.'); return; }
+    if (btn) { btn.disabled = true; btn.textContent = '변경 중…'; }
+    var raw = await verifyPinForMemberKey(memberId, cur);
+    if (!raw || raw.length !== 32) {
+      var ms = recordPinBackoff();
+      if (curEl) { curEl.value = ''; try { curEl.focus(); } catch (e) {} }
+      if (ms > 0) fail('현재 비밀번호가 맞지 않아요. ' + Math.ceil(ms / 1000) + '초 뒤에 다시 시도해 주세요.');
+      else fail('현재 비밀번호가 맞지 않아요. 다시 확인해 주세요.');
+      return;
+    }
+    var iter = (S.prayerLock && S.prayerLock.iter) || ITER;
+    try {
+      var salt = new Uint8Array(16); crypto.getRandomValues(salt);
+      var iv = new Uint8Array(12); crypto.getRandomValues(iv);
+      var bits = await deriveBits(np, bufToB64(salt), iter);
+      var key = await crypto.subtle.importKey('raw', bits, { name: 'AES-GCM' }, false, ['encrypt']);
+      var ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv }, key, raw));
+      var rec = { v: 1, iter: iter, s: bufToB64(salt), i: bufToB64(iv), c: bufToB64(ct), at: Date.now() };
+      if (!lsSet(pwOverrideKey(S.cellId, memberId), rec)) { fail('저장하지 못했어요. 기기 저장소를 확인해 주세요.'); return; }
+    } catch (e) {
+      fail('비밀번호를 바꾸지 못했어요. 다시 시도해 주세요.');
+      return;
+    }
+    lsDel(K.unlockBackoff);
+    closeSheet();
+    render();
+    toast('기도제목 비밀번호를 바꿨어요. 이 기기에서만 적용돼요.');
+  }
+  async function resetPinOverrideFromForm() {
+    var form = document.getElementById('pinChangeForm');
+    if (!form) return;
+    var errEl = form.querySelector('#pc-error');
+    var sel = form.querySelector('#pc-member');
+    var curEl = form.querySelector('#pc-current');
+    function fail(msg) { if (errEl) { errEl.hidden = false; errEl.textContent = msg; } }
+    if (errEl) { errEl.hidden = true; errEl.textContent = ''; }
+    var memberId = sel ? sel.value : '';
+    if (!memberId) { fail('셀원을 선택해 주세요.'); return; }
+    if (!hasPwOverride(memberId)) { fail('이 기기에서 바꾼 비밀번호가 없어요.'); return; }
+    var left = unlockWaitSec();
+    if (left > 0) { fail('비밀번호를 여러 번 틀렸어요. ' + left + '초 뒤에 다시 시도해 주세요.'); return; }
+    var cur = String(curEl.value || '');
+    if (!isFourDigits(cur)) { fail('지금 쓰는 4자리 비밀번호를 먼저 입력해 주세요.'); return; }
+    var raw = await verifyPinForMemberKey(memberId, cur);
+    if (!raw || raw.length !== 32) {
+      var ms = recordPinBackoff();
+      if (curEl) { curEl.value = ''; try { curEl.focus(); } catch (e) {} }
+      if (ms > 0) fail('현재 비밀번호가 맞지 않아요. ' + Math.ceil(ms / 1000) + '초 뒤에 다시 시도해 주세요.');
+      else fail('현재 비밀번호가 맞지 않아요. 다시 확인해 주세요.');
+      return;
+    }
+    lsDel(K.unlockBackoff);
+    openConfirm({
+      title: '초기 번호로 되돌릴까요?',
+      description: '이 기기에서 바꾼 비밀번호를 지우고 처음 받은 4자리 번호로 되돌려요. 처음 받은 번호를 알아야 열 수 있어요.',
+      confirmLabel: '되돌리기',
+      onConfirm: function () {
+        lsDel(pwOverrideKey(S.cellId, memberId));
+        render();
+        toast('처음 받은 4자리 번호로 되돌렸어요.');
+      }
+    });
   }
 
   /* ======================================================================
@@ -2425,6 +2627,8 @@
       case 'card-answer': answerCardPrayer(el.getAttribute('data-id')); break;
       case 'unlock-member': openUnlockModal('member', el.getAttribute('data-id')); break;
       case 'lock-member': lockMember(el.getAttribute('data-id')); break;
+      case 'change-pin': openPinChangeModal(el.getAttribute('data-id') || ''); break;
+      case 'reset-pin-override': resetPinOverrideFromForm(); break;
       case 'leader-unlock': openUnlockModal('leader', ''); break;
       case 'leader-lock': lockAllPrayers(); break;
       case 'delete-prayer': askDeletePrayer(el.getAttribute('data-id')); break;
@@ -2455,6 +2659,7 @@
     if (!f || !f.id && !f.getAttribute) return;
     if (f.id === 'gateForm') { onGateSubmit(e); return; }
     if (f.id === 'unlockForm') { e.preventDefault(); handleUnlockSubmit(f); return; }
+    if (f.id === 'pinChangeForm') { e.preventDefault(); handlePinChange(f); return; }
     if (f.id === 'prayerForm') { e.preventDefault(); handlePrayerForm(f); return; }
     if (f.getAttribute && f.getAttribute('data-member-form')) { e.preventDefault(); handleMemberForm(f); return; }
     if (f.id === 'restoreForm') { e.preventDefault(); handleRestore(f); return; }
@@ -2469,9 +2674,14 @@
       return;
     }
     if (t.id === 'unlockPin') {
-      // v15+: 영문·숫자·특수문자 비밀번호를 그대로 받는다(숫자만 남기던 처리 제거).
+      // v15+: 영문·숫자·특수문자 비밀번호를 그대로 받는다(숫자만 남기던 처리 제거). v21: 비밀번호는 4자리 숫자.
       var uerr = document.getElementById('unlockError');
       if (uerr && !uerr.hidden && unlockWaitSec() === 0) { uerr.hidden = true; uerr.textContent = ''; }
+      return;
+    }
+    if (t.id === 'pc-current' || t.id === 'pc-new' || t.id === 'pc-confirm') {
+      var perr = document.getElementById('pc-error');
+      if (perr && !perr.hidden) { perr.hidden = true; perr.textContent = ''; }
       return;
     }
     var mid = t.getAttribute('data-reason');
@@ -2509,6 +2719,16 @@
   function onChange(e) {
     var t = e.target;
     if (!t || !t.getAttribute) return;
+    if (t.id === 'pc-member') {
+      var pf = document.getElementById('pinChangeForm');
+      if (pf) {
+        var pes = pf.querySelectorAll('#pc-current, #pc-new, #pc-confirm');
+        for (var pi = 0; pi < pes.length; pi++) pes[pi].value = '';
+        var perr = pf.querySelector('#pc-error');
+        if (perr) { perr.hidden = true; perr.textContent = ''; }
+        updatePinOverrideUI();
+      }
+    }
     if (t.getAttribute('data-reason') != null || t.getAttribute('data-note') != null) saveAttendance();
     var uid = t.getAttribute('data-urgent');
     if (uid != null) toggleCardUrgent(uid, !!t.checked);
