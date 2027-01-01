@@ -46,6 +46,25 @@
     { v: 'prayer', label: '기도', icon: 'heart' },
     { v: 'manage', label: '관리', icon: 'users' }
   ];
+  // 카드형 셀(2번 임현우 셀)은 출석·기도를 한 화면으로 합쳐 3개 탭(현황·출석·기도·관리)만 쓴다.
+  function mergedTabEnabled() { return cardUiEnabled() && !S.isAdmin; }
+  function tabsForUi() {
+    if (mergedTabEnabled()) return [
+      { v: 'status', label: '현황', icon: 'chart' },
+      { v: 'combined', label: '출석·기도', icon: 'clipboard' },
+      { v: 'manage', label: '관리', icon: 'users' }
+    ];
+    return TABS;
+  }
+  // 예전 탭 이름(기도/prayers 등)이나 해시가 남아 있어도 빈 화면 없이 맞는 탭으로 보낸다.
+  function resolveTab(v) {
+    if (mergedTabEnabled()) {
+      if (v === 'status' || v === 'manage') return v;
+      return 'combined';
+    }
+    if (v === 'prayers') return 'prayer';
+    return (v === 'status' || v === 'prayer' || v === 'manage') ? v : 'attendance';
+  }
 
   var ICONS = {
     chart: '<line x1="18" x2="18" y1="20" y2="10"/><line x1="12" x2="12" y1="20" y2="4"/><line x1="6" x2="6" y1="20" y2="14"/>',
@@ -415,7 +434,7 @@
     return ids == null ? S.cells.map(function (c) { return c.id; }) : ids;
   }
   async function loadScopeIfNeeded() {
-    if (S.tab !== 'prayer') return;
+    if (S.tab !== 'prayer' && S.tab !== 'combined') return;
     var ids = scopeCellIds();
     await Promise.all(ids.map(function (id) { return ensureCellPrayers(id); }));
   }
@@ -466,6 +485,7 @@
     var prevDate = S.date;
     S.cellId = cid;
     S.cell = cellOf(cid);
+    S.tab = resolveTab(S.tab);
     S.roster = lsGet(K.roster + cid, {});
     if (!S.roster || typeof S.roster !== 'object') S.roster = {};
     S.members = getMembers(cid);
@@ -494,7 +514,25 @@
   async function openSession(plain, session) {
     applyPlain(plain, session);
     await openCell(S.cellId);
+    applyInitialTabFromLocation();
     render();
+  }
+
+  // URL 해시나 예전 버전이 localStorage에 남긴 마지막 탭('prayers' 등)을 안전하게 흡수한다.
+  function applyInitialTabFromLocation() {
+    var h = '';
+    try { h = decodeURIComponent(String(location.hash || '')).replace(/^#\/?/, '').trim().toLowerCase(); } catch (e) { h = ''; }
+    if (!h) {
+      var legacy = lsGet('dc.v1.tab', null) || lsGet('dc.v1.lastTab', null);
+      if (typeof legacy === 'string') h = legacy.trim().toLowerCase();
+    }
+    if (!h) return;
+    if (h === '기도' || h === 'prayer' || h === 'prayers' || h === 'prayer-tab') S.tab = 'prayer';
+    else if (h === '출석' || h === 'attendance') S.tab = 'attendance';
+    else if (h === 'status' || h === '현황') S.tab = 'status';
+    else if (h === 'manage' || h === '관리') S.tab = 'manage';
+    else if (h === 'combined' || h === '출석·기도' || h === '출석 기도' || h === '출석기도') S.tab = 'combined';
+    S.tab = resolveTab(S.tab);
   }
 
   function logout(expired) {
@@ -706,10 +744,12 @@
    * ====================================================================== */
   function render() {
     if (!S.session) { renderGate(); return; }
+    S.tab = resolveTab(S.tab);
     var app = document.getElementById('app');
     app.innerHTML = shellHTML();
     var main = document.getElementById('main');
-    if (S.tab === 'prayer') main.innerHTML = prayerTabHTML();
+    if (S.tab === 'combined') main.innerHTML = combinedTabHTML();
+    else if (S.tab === 'prayer') main.innerHTML = prayerTabHTML();
     else if (S.tab === 'status') main.innerHTML = statusTabHTML();
     else if (S.tab === 'manage') main.innerHTML = manageTabHTML();
     else main.innerHTML = attendanceTabHTML();
@@ -725,7 +765,7 @@
         (S.isAdmin ? '<button type="button" class="btn btn-secondary" data-act="cell-picker">셀 바꾸기</button>' : '') +
         '</header>';
     }
-    if (S.tab === 'attendance') html += dateNavHTML();
+    if (S.tab === 'attendance' || S.tab === 'combined') html += dateNavHTML();
     html += '<main id="main"></main></div>';
     html += tabbarHTML();
     return html;
@@ -754,8 +794,9 @@
   }
 
   function tabbarHTML() {
-    var out = '<nav aria-label="메뉴" class="tabbar"><div class="tabbar-inner">';
-    TABS.forEach(function (t) {
+    var tabs = tabsForUi();
+    var out = '<nav aria-label="메뉴" class="tabbar"><div class="tabbar-inner' + (tabs.length === 3 ? ' is-3' : '') + '">';
+    tabs.forEach(function (t) {
       var active = S.tab === t.v;
       out += '<button type="button" class="tabbtn' + (active ? ' is-active' : '') + (active && t.v === 'prayer' ? ' is-prayer' : '') + '"' +
         (active ? ' aria-current="page"' : '') + ' data-tab="' + t.v + '">' + ic(t.icon) + '<span>' + t.label + '</span></button>';
@@ -838,6 +879,80 @@
     return html;
   }
 
+  /* ---------------- 통합 탭(출석·기도, 카드형 셀) ---------------- */
+  function combinedTabHTML() {
+    var attMap = S.att[S.date] || {};
+    var roster = membersForAttendance(S.members, attMap);
+    var t = tallyAttendance(S.members, attMap);
+    // 기도 목록·복사도 출석 탭과 같은 주일을 본다.
+    if (prayerWeeksEnabled()) S.prayerDate = S.date;
+    var weekPrayers = (S.prayers || []).filter(function (p) { return prayerWeekOf(p) === S.date; });
+    var pr = tallyPrayers(weekPrayers);
+    var ongoing = prayerRows([S.cellId], S.memberFilter, 'ongoing');
+    var answered = prayerRows([S.cellId], S.memberFilter, 'answered');
+    var activeMembers = S.members.filter(function (m) { return !m.is_resting; });
+    var counts = [['출석', t.present], ['온라인', t.online], ['결석', t.absent], ['미정', t.undecided]];
+
+    var html = '<div class="stack">';
+    html += '<section aria-label="요약" class="summary">' +
+      '<p class="summary-date">' + formatSunday(S.date) + '</p>' +
+      '<div class="summary-row">' +
+        '<p class="summary-lead">출석 <span class="summary-big">' + t.present + '</span><span class="summary-total"> / ' + t.total + '명</span></p>' +
+        '<p class="summary-rate">' + t.rate + '%</p>' +
+      '</div>' +
+      '<div role="progressbar" aria-label="출석률" aria-valuenow="' + t.rate + '" aria-valuemin="0" aria-valuemax="100" class="progress"><div class="progress-bar" style="width:' + t.rate + '%"></div></div>' +
+      '<dl class="summary-counts">' + counts.map(function (c) {
+        return '<div class="summary-count"><dt>' + c[0] + '</dt><dd>' + c[1] + '</dd></div>';
+      }).join('') + '</dl>' +
+      '<p class="summary-foot">기도제목 진행 <b>' + pr.ongoing + '</b> · 응답 <b>' + pr.answered + '</b></p>' +
+      '</section>';
+
+    html += '<div class="grid2">' +
+      '<button type="button" class="btn btn-outline" data-act="mark-all"' + (roster.length === 0 ? ' disabled' : '') + '>' + ic('check-check') + '전체 출석</button>' +
+      '<button type="button" class="btn btn-outline" data-act="reset"' + (roster.length === 0 ? ' disabled' : '') + '>' + ic('rotate-ccw') + '초기화</button>' +
+      '</div>';
+    html += '<div class="grid2">' +
+      '<button type="button" class="btn btn-outline btn-quick" data-act="carry-attendance">지난 내용 가져오기</button>' +
+      '<button type="button" class="btn btn-outline btn-quick" data-act="carry-prayer">지난 기도 가져오기</button>' +
+      '</div>';
+
+    if (roster.length === 0) {
+      html += '<p class="empty">출석할 셀원이 없어요.</p>';
+    } else {
+      html += '<ul class="mc-list">' + roster.map(function (m) { return memberCardHTML(m, attMap); }).join('') + '</ul>';
+    }
+
+    html += '<section aria-label="기도제목">' +
+      '<h2 class="section-title">기도제목</h2>' +
+      '<div role="group" aria-label="셀원" class="chips">' +
+        '<button type="button" class="pill' + (!S.memberFilter ? ' is-selected' : '') + '" aria-pressed="' + (!S.memberFilter) + '" aria-label="셀원 전체" data-act="member" data-id="">전체</button>' +
+        activeMembers.map(function (m) {
+          var av = avatarHTML(m, 'ava-chip');
+          return '<button type="button" class="pill' + (S.memberFilter === m.id ? ' is-selected' : '') + (av ? ' has-ava' : '') + '" aria-pressed="' + (S.memberFilter === m.id) + '" data-act="member" data-id="' + esc(m.id) + '">' +
+            av + '<span>' + esc(displayName({ name: m.name, birth_year: null })) + '</span></button>';
+        }).join('') +
+      '</div>' +
+      '<div class="section-head"><h2>진행 중 ' + ongoing.length + '</h2></div>' +
+      (ongoing.length === 0
+        ? '<p class="empty">' + formatSunday(S.date) + '에는 진행 중인 기도제목이 없어요.</p>'
+        : '<ul class="prayer-list">' + ongoing.map(prayerItemHTML).join('') + '</ul>') +
+      '<button type="button" class="answered-toggle mt-2" aria-expanded="' + (S.showAnswered ? 'true' : 'false') + '" data-act="toggle-answered">응답된 기도 (' + answered.length + ')' + ic('chevron-down') + '</button>' +
+      (S.showAnswered
+        ? '<div class="mt-2">' + (answered.length === 0
+            ? '<p class="empty-plain">아직 응답된 기도가 없어요.</p>'
+            : '<ul class="prayer-list">' + answered.map(prayerItemHTML).join('') + '</ul>') + '</div>'
+        : '') +
+      '<button type="button" class="btn btn-ink btn-block h14 mt-2" data-act="add-prayer"' + (activeMembers.length === 0 ? ' disabled' : '') + '>' + ic('plus') + '기도제목 추가</button>' +
+      '</section>';
+
+    html += '<div class="grid2">' +
+      '<button type="button" class="btn btn-primary btn-lg" data-act="copy-report">' + ic('copy') + '출석 복사</button>' +
+      '<button type="button" class="btn btn-primary btn-lg" data-act="copy-prayer-topics">' + ic('copy') + '기도제목 복사</button>' +
+      '</div>';
+    html += '</div>';
+    return html;
+  }
+
   /* ---------------- 카드형 출석 ---------------- */
   // 이 주일의 그 셀원 '진행 중' 기도제목을 최신순으로.
   function ongoingPrayersOf(memberId, week) {
@@ -865,8 +980,6 @@
     html += '<div role="group" aria-label="' + esc(dn) + ' 출석" class="mc-btns">' + STATUSES.map(function (x) {
       return '<button type="button" class="mc-btn' + (st === x.v ? ' is-' + x.v : '') + '" aria-label="' + esc(dn) + ' ' + x.label + '" aria-pressed="' + (st === x.v) + '" data-act="status" data-id="' + esc(m.id) + '" data-status="' + x.v + '">' + x.label + '</button>';
     }).join('') + '</div>';
-    html += '<label class="mc-label"><span class="mc-cap">특이사항</span>' +
-      '<textarea class="mc-input" rows="2" maxlength="300" placeholder="특이사항을 입력해 주세요" data-note="' + esc(m.id) + '">' + esc(e.r || '') + '</textarea></label>';
     html += '<label class="mc-label"><span class="mc-cap">기도제목</span>' +
       '<textarea class="mc-input" rows="2" maxlength="500" placeholder="기도제목을 입력해 주세요" data-card-prayer="' + esc(m.id) + '">' + esc(rec ? rec.content || '' : '') + '</textarea></label>';
     html += '<label class="mc-check"><input type="checkbox" data-urgent="' + esc(m.id) + '"' + (rec && rec.urgent ? ' checked' : '') + '><span>긴급 기도</span></label>';
@@ -959,7 +1072,8 @@
       hadPrev = true;
       var ce = curMap[m.id];
       if (ce && ce.s) return; // 이번 주일에 이미 표시한 셀원은 그대로 둔다.
-      curMap[m.id] = { s: pe.s, r: pe.r || '' };
+      // 직전 주일의 출석 상태만 복사한다(기존에 이 날짜에 저장된 결석 사유 r 은 그대로 둠).
+      curMap[m.id] = Object.assign({}, ce || {}, { s: pe.s });
       copied += 1;
     });
     if (!copied) {
@@ -969,7 +1083,7 @@
     S.att[S.date] = curMap;
     saveAttendance();
     render();
-    toast('지난 주일 내용을 ' + copied + '명 불러왔어요.');
+    toast('지난 주일 출석을 ' + copied + '명 불러왔어요.');
   }
   async function carryPrayer() {
     await ensureCellPrayers(S.cellId);
@@ -1284,6 +1398,7 @@
    *  ACTIONS
    * ====================================================================== */
   async function switchTab(v) {
+    v = resolveTab(v);
     if (S.tab === v) return;
     await flushAllCardPrayers();
     S.tab = v;
@@ -1687,7 +1802,7 @@
     var rerender = false;
     if (S.date === S.lastSunday && S.date !== ts) {
       S.date = ts;
-      if (S.tab === 'attendance') rerender = true;
+      if (S.tab === 'attendance' || S.tab === 'combined') rerender = true;
     }
     S.lastSunday = ts;
     var us = upcomingSunday();
@@ -1696,7 +1811,7 @@
       if (prayerWeeksEnabled()) {
         // prayer_weeks 셀은 출석 탭 주일도 같이 넘어간다.
         if (S.date === S.lastSunday && S.date !== us) S.date = us;
-        if (S.tab === 'attendance' || S.tab === 'prayer') rerender = true;
+        if (S.tab === 'attendance' || S.tab === 'prayer' || S.tab === 'combined') rerender = true;
       }
     }
     S.lastPrayerAnchor = us;
@@ -1825,6 +1940,11 @@
   });
   document.addEventListener('visibilitychange', function () { if (!document.hidden) refreshSunday(); });
   window.addEventListener('focus', refreshSunday);
+  window.addEventListener('hashchange', function () {
+    if (!S.session) return;
+    applyInitialTabFromLocation();
+    render();
+  });
 
   // Android 뒤로가기: 열린 시트가 있으면 닫고 true
   window.__onBack = function () {
