@@ -392,6 +392,10 @@
   function prayerLockEnabled() {
     return !!(S.prayerLock && S.prayerLock.v === 1 && !S.isAdmin && S.cell && S.cell.id === S.cellId);
   }
+  // 전체 기도제목 복사는 셀리더 전체 열기(마스터 재인증) 상태에서만 가능하다.
+  function prayerCopyLocked() {
+    return prayerLockEnabled() && !S.leaderUnlocked;
+  }
   function memberOfCell(memberId) {
     for (var i = 0; i < S.members.length; i++) if (S.members[i].id === memberId) return S.members[i];
     return null;
@@ -1100,7 +1104,9 @@
 
     html += '<div class="grid2">' +
       '<button type="button" class="btn btn-primary btn-lg" data-act="copy-report">' + ic('copy') + '출석 복사</button>' +
-      '<button type="button" class="btn btn-primary btn-lg" data-act="copy-prayer-topics">' + ic('copy') + '기도제목 복사</button>' +
+      (prayerCopyLocked()
+        ? '<button type="button" class="btn btn-primary btn-lg is-leader-only" data-act="copy-prayer-topics" aria-label="기도제목 복사 (셀리더 전용)">🔒 기도제목 복사</button>'
+        : '<button type="button" class="btn btn-primary btn-lg" data-act="copy-prayer-topics">' + ic('copy') + '기도제목 복사</button>') +
       '</div>';
     html += '</div>';
     return html;
@@ -1779,6 +1785,11 @@
   }
 
   async function copyPrayerTopics() {
+    // 셀원별 잠금 셀: 셀리더 전체 열기(554428 재인증) 상태가 아니면 클립보드 복사를 실행하지 않는다.
+    if (prayerCopyLocked()) {
+      toast('전체 기도제목 복사는 셀리더만 가능해요. 상단 ‘셀리더 전체 열기’ 후 이용해 주세요.');
+      return;
+    }
     var cellIds = S.isAdmin ? cellsInScope(S.scope, S.cell, S.cells) : [S.cellId];
     var rows = prayerRows(cellIds, S.memberFilter, 'ongoing');
     var lockedCount = lockedPrayerCount(cellIds, S.memberFilter, 'ongoing');
