@@ -292,7 +292,29 @@ select.input { appearance: none; -webkit-appearance: none; padding-right: 32px;
 /* v15: 기도제목 잠금 해제 모달의 16자/20자 비밀번호 입력칸 (숫자 전용 스타일 대신 공통 비밀번호 입력칸 사용) */
 #unlockForm .pw-wrap { margin-bottom: 8px; }
 .gate-msg { margin-top: 8px; font-size: 14px; font-weight: 500; min-height: 21px; color: var(--destructive); }
+.gate-msg.is-hint { color: var(--muted-foreground); font-weight: 400; }
 .gate-submit { margin-top: 16px; height: 56px; min-height: 56px; border-radius: 16px; font-size: 16px; }
+/* v19: 입장 게이트 셀 선택 피커 */
+.gate-label-pw { margin-top: 18px; }
+.cell-field {
+  width: 100%; min-height: 56px; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 0 14px 0 16px; border-radius: 16px; border: 1px solid var(--input); background: var(--card);
+  text-align: left; transition: border-color .15s ease;
+}
+.cell-field:hover { border-color: var(--ring); }
+.cell-field-text { font-size: 17px; font-weight: 700; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cell-field-text.is-placeholder { color: var(--muted-foreground); font-weight: 500; }
+.cell-field .ic { width: 20px; height: 20px; color: var(--muted-foreground); }
+.cellpicker { display: flex; flex-direction: column; gap: 8px; }
+.cellpicker-search { position: sticky; top: -20px; z-index: 2; margin: -8px -2px 0; padding: 8px 2px 6px; background: var(--card); }
+.cellpicker-search .input { height: 46px; border-radius: 14px; font-size: 16px; padding: 0 14px; }
+.cellpicker-list { display: flex; flex-direction: column; gap: 2px; }
+.cell-empty { padding: 28px 8px; text-align: center; color: var(--muted-foreground); font-size: 15px; }
+.cellpicker-admin { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; margin-top: 4px; padding: 14px 12px 2px; border-top: 1px solid var(--border); text-align: left; color: var(--muted-foreground); }
+.cellpicker-admin-main { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; font-weight: 700; color: var(--foreground); }
+.cellpicker-admin-main .ic { width: 15px; height: 15px; color: var(--muted-foreground); }
+.cellpicker-admin-sub { font-size: 12px; color: var(--muted-foreground); }
+.cellpicker-admin.is-selected .cellpicker-admin-main { color: var(--primary); }
 
 /* ---------- sheets ---------- */
 .overlay { position: fixed; inset: 0; background: rgba(10, 14, 13, .45); z-index: 60; animation: fade .15s ease-out; }

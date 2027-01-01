@@ -18,11 +18,14 @@
  *    셀리더 전용 마스터 비밀번호로 9명 전체를 연다.
  *  - 비밀번호 연속 오답은 UI 지수 백오프(3회 5초 → 4회 15초 → 5회 30초 → 6회+ 60초)로 입력을 잠시 막는다
  *    (로그인 게이트는 그에 더해 5회 오답부터 5분 잠금).
+ *  - v19: 입장 게이트에 46셀 공개 선택 피커(cells_index.js — id·중그룹명·셀리더 이름만) 추가.
+ *    선택한 셀의 암호문(bundle.cells[id])만 복호화 검증하고, '관리자 전체 보기'는 bundle.admin만 검증한다.
  */
 (function () {
   'use strict';
 
   var B = window.__CELL_BUNDLE__;
+  var CELL_INDEX = window.__CELL_INDEX__ || [];
   var ITER = B.iter;
   var DAY = 86400000;
   var WEEK = 6048e5;
@@ -364,16 +367,21 @@
     var text = await decryptEntry(bits, entry);
     return { kind: kind, id: id, bits: bits, text: text };
   }
-  async function attemptUnlock(password) {
-    var tasks = [];
-    Object.keys(B.cells).forEach(function (id) {
-      tasks.push(attempt(password, 'cell', Number(id), B.cells[id]));
-    });
-    tasks.push(attempt(password, 'admin', null, B.admin));
-    var res = await Promise.any(tasks);
+  // v19: 게이트에서 고른 셀(또는 관리자)의 암호문 하나만 복호화 검증한다.
+  async function attemptSelected(password, sel) {
+    var res;
+    if (sel === 'admin') {
+      res = await attempt(password, 'admin', null, B.admin);
+      res.plain = JSON.parse(res.text);
+      if (res.plain.t !== 'admin') throw new Error('kind');
+      return res;
+    }
+    var id = Number(sel);
+    var entry = B.cells[String(id)];
+    if (!entry) throw new Error('cell');
+    res = await attempt(password, 'cell', id, entry);
     res.plain = JSON.parse(res.text);
-    if (res.kind === 'admin' && res.plain.t !== 'admin') throw new Error('kind');
-    if (res.kind === 'cell' && res.plain.t !== 'cell') throw new Error('kind');
+    if (res.plain.t !== 'cell' || !res.plain.cell || res.plain.cell.id !== id) throw new Error('kind');
     return res;
   }
 
@@ -848,22 +856,110 @@
       updateGateUI();
     }, 250);
   }
+  function gateSelectionText(sel) {
+    if (sel === 'admin') return '관리자 전체 보기';
+    if (sel == null) return '';
+    for (var i = 0; i < CELL_INDEX.length; i++) {
+      if (CELL_INDEX[i].id === sel) return CELL_INDEX[i].group_name + ' 중그룹 · ' + CELL_INDEX[i].leader_name + ' 셀';
+    }
+    return '';
+  }
   function updateGateUI() {
     if (!gate) return;
     var input = document.getElementById('pw');
     var submit = document.getElementById('pwSubmit');
     var msg = document.getElementById('pw-msg');
     if (!input || !submit || !msg) return;
+    var cellText = document.getElementById('cellFieldText');
+    if (cellText) {
+      var label = gateSelectionText(gate.selected);
+      cellText.textContent = label || '셀 선택';
+      cellText.className = 'cell-field-text' + (label ? '' : ' is-placeholder');
+    }
+    var pwLabel = document.getElementById('pwLabel');
+    if (pwLabel) pwLabel.textContent = gate.selected === 'admin' ? '관리자 비밀번호' : '셀 공통 입장 비밀번호';
     var lk = lockSnapshot();
     var locked = lk.until > Date.now();
     var text = gateMessage();
-    msg.textContent = text;
+    if (!text && !gate.selected) {
+      msg.textContent = '셀을 먼저 선택해 주세요.';
+      msg.className = 'gate-msg is-hint';
+    } else {
+      msg.textContent = text;
+      msg.className = 'gate-msg';
+    }
     var bad = locked || gate.left != null;
     input.setAttribute('aria-invalid', bad ? 'true' : 'false');
     input.disabled = locked || gate.busy;
-    submit.disabled = locked || gate.busy || !input.value;
+    submit.disabled = locked || gate.busy || !input.value || !gate.selected;
     submit.textContent = gate.busy ? '확인 중…' : '들어가기';
     if (locked) startGateTimer();
+  }
+  /* v19: 입장 게이트 셀 선택 피커(중그룹별 46셀 + 검색 + 관리자 전체 보기) */
+  function gateGroups() {
+    var gs = [];
+    CELL_INDEX.forEach(function (c) { if (gs.indexOf(c.group_name) === -1) gs.push(c.group_name); });
+    return gs;
+  }
+  function gatePickerListHTML(q) {
+    var norm = function (s) { return String(s == null ? '' : s).replace(/\s+/g, '').toLowerCase(); };
+    var qq = norm(q);
+    var out = '';
+    var shown = 0;
+    gateGroups().forEach(function (g) {
+      var hits = CELL_INDEX.filter(function (c) {
+        if (c.group_name !== g) return false;
+        if (!qq) return true;
+        return norm(c.leader_name + '셀' + c.group_name + '중그룹' + c.id + '번').indexOf(qq) !== -1;
+      });
+      if (!hits.length) return;
+      out += '<p class="picker-group">' + esc(g) + ' 중그룹</p>';
+      hits.forEach(function (c) {
+        var sel = gate && gate.selected === c.id;
+        shown++;
+        out += '<button type="button" class="picker-item' + (sel ? ' is-selected' : '') + '" data-act="gate-pick-cell" data-cell="' + c.id + '">' +
+          '<span class="picker-name">' + esc(c.leader_name) + ' 셀</span>' +
+          '<span class="picker-sub">' + esc(c.group_name) + ' 중그룹</span>' +
+          (sel ? ic('check') : '') + '</button>';
+      });
+    });
+    return shown ? out : '<p class="cell-empty">검색 결과가 없어요. 이름을 다시 확인해 주세요.</p>';
+  }
+  function openGatePicker() {
+    if (!gate || gate.busy) return;
+    var adminSel = gate.selected === 'admin';
+    openSheet({
+      title: '셀 선택',
+      tall: true,
+      html: '<div class="cellpicker">' +
+        '<div class="cellpicker-search">' +
+          '<input id="cellSearch" class="input" type="search" inputmode="search" enterkeyhint="search" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="셀 이름 · 중그룹 검색" aria-label="셀 검색">' +
+        '</div>' +
+        '<div id="cellList" class="cellpicker-list">' + gatePickerListHTML('') + '</div>' +
+        '<button type="button" class="cellpicker-admin' + (adminSel ? ' is-selected' : '') + '" data-act="gate-pick-admin">' +
+          '<span class="cellpicker-admin-main">' + ic('lock') + '관리자 전체 보기</span>' +
+          '<span class="cellpicker-admin-sub">46개 셀 전체 관리' + (adminSel ? ' · 선택됨' : '') + '</span>' +
+        '</button>' +
+      '</div>'
+    });
+    var list = document.getElementById('cellList');
+    if (list && gate.selected != null) {
+      var selEl = list.querySelector('.is-selected');
+      if (selEl && selEl.scrollIntoView) { try { selEl.scrollIntoView({ block: 'center' }); } catch (e) {} }
+    }
+  }
+  function selectGateCell(sel) {
+    if (!gate) return;
+    if (sel !== 'admin') {
+      sel = Number(sel);
+      if (!CELL_INDEX.some(function (c) { return c.id === sel; })) return;
+    }
+    gate.selected = sel;
+    gate.left = null;
+    closeSheet();
+    updateGateUI();
+    var input = document.getElementById('pw');
+    if (input) { try { input.focus(); } catch (e) {} }
   }
   function renderGate() {
     stopGateTimer();
@@ -871,9 +967,13 @@
     app.innerHTML = '<main class="gate">' +
       '<img src="icons/icon-192.png" alt="" width="64" height="64" class="gate-icon">' +
       '<h1 class="gate-title">셀 출석·기도제목</h1>' +
-      '<p class="gate-sub">우리 셀의 공통 입장 비밀번호를 입력해 주세요.</p>' +
+      '<p class="gate-sub">소속 셀을 고르고 공통 입장 비밀번호를 입력해 주세요.</p>' +
       '<form id="gateForm" class="gate-form" novalidate autocomplete="off">' +
-        '<label for="pw" class="gate-label">셀 공통 입장 비밀번호</label>' +
+        '<p id="cellFieldLabel" class="gate-label">소속 셀</p>' +
+        '<button type="button" id="cellField" class="cell-field" data-act="gate-open-picker" aria-haspopup="dialog" aria-labelledby="cellFieldLabel cellFieldText">' +
+          '<span id="cellFieldText" class="cell-field-text is-placeholder">셀 선택</span>' + ic('chevron-down') +
+        '</button>' +
+        '<label for="pw" id="pwLabel" class="gate-label gate-label-pw">셀 공통 입장 비밀번호</label>' +
         '<div class="pw-wrap">' +
           '<input id="pw" name="password" type="password" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="200" class="input pw-input" aria-describedby="pw-msg" aria-invalid="false">' +
           '<button type="button" id="pwEye" class="btn btn-ghost icon-btn pw-eye" aria-label="비밀번호 보기">' + ic('eye') + '</button>' +
@@ -882,7 +982,7 @@
         '<button type="submit" id="pwSubmit" class="btn btn-primary gate-submit btn-block" disabled>들어가기</button>' +
       '</form>' +
     '</main>';
-    gate = { busy: false, visible: false, left: null };
+    gate = { busy: false, visible: false, left: null, selected: null };
     var input = document.getElementById('pw');
     var eye = document.getElementById('pwEye');
     input.addEventListener('input', updateGateUI);
@@ -901,13 +1001,14 @@
     var input = document.getElementById('pw');
     var lk = lockSnapshot();
     if (lk.until > Date.now()) { updateGateUI(); return; }
+    if (!gate.selected) { updateGateUI(); return; }
     var pw = input.value;
     if (!pw) return;
     gate.busy = true;
     gate.left = null;
     updateGateUI();
     var res = null;
-    try { res = await attemptUnlock(pw); } catch (err) { res = null; }
+    try { res = await attemptSelected(pw, gate.selected); } catch (err) { res = null; }
     if (!gate) return;
     if (res) {
       lsDel(K.lock);
@@ -2291,6 +2392,9 @@
         if (req && typeof req.onConfirm === 'function') req.onConfirm();
         break;
       }
+      case 'gate-open-picker': openGatePicker(); break;
+      case 'gate-pick-cell': selectGateCell(el.getAttribute('data-cell')); break;
+      case 'gate-pick-admin': selectGateCell('admin'); break;
       case 'prev-week': S.date = addWeeks(S.date, -1); if (prayerWeeksEnabled()) S.prayerDate = S.date; render(); break;
       case 'next-week': S.date = addWeeks(S.date, 1); if (prayerWeeksEnabled()) S.prayerDate = S.date; render(); break;
       case 'this-week': S.date = attendanceSunday(); if (prayerWeeksEnabled()) S.prayerDate = S.date; render(); break;
@@ -2355,6 +2459,11 @@
   function onInput(e) {
     var t = e.target;
     if (!t || !t.getAttribute) return;
+    if (t.id === 'cellSearch') {
+      var cl = document.getElementById('cellList');
+      if (cl && gate) cl.innerHTML = gatePickerListHTML(t.value);
+      return;
+    }
     if (t.id === 'unlockPin') {
       // v15+: 영문·숫자·특수문자 비밀번호를 그대로 받는다(숫자만 남기던 처리 제거).
       var uerr = document.getElementById('unlockError');
@@ -2427,6 +2536,7 @@
   window.__dcState = function () {
     return {
       locked: !S.session,
+      gateSelected: gate ? gate.selected : null,
       session: S.session ? { r: S.session.r, c: S.session.c, exp: S.session.exp } : null,
       isAdmin: !!S.isAdmin,
       cellId: S.cellId || null,
